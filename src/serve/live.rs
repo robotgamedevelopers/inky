@@ -135,6 +135,11 @@ pub(super) struct LiveCounters {
     mixed_prefill_finishes: AtomicU64,
     pub(super) mixed_loopcd_prefill_steps: AtomicU64,
     pub(super) mixed_short_prefill_changed_steps: AtomicU64,
+    pub(super) cold_prefix_opportunities: AtomicU64,
+    pub(super) cold_prefix_candidate_rows: AtomicU64,
+    pub(super) cold_prefix_checkpoints: AtomicU64,
+    pub(super) cold_prefix_rebinds: AtomicU64,
+    pub(super) cold_prefix_reused_rows: AtomicU64,
     batched_span_logits_steps: AtomicU64,
     mixed_tail_plans: AtomicU64,
     moe_decode_rg_passes: AtomicU64,
@@ -324,6 +329,11 @@ impl LiveCounters {
         put(obj, "mixed_prefill_finishes_total", self.mixed_prefill_finishes.load(Ordering::Relaxed));
         put(obj, "mixed_loopcd_prefill_steps_total", self.mixed_loopcd_prefill_steps.load(Ordering::Relaxed));
         put(obj, "mixed_short_prefill_changed_steps_total", self.mixed_short_prefill_changed_steps.load(Ordering::Relaxed));
+        put(obj, "cold_prefix_opportunities_total", self.cold_prefix_opportunities.load(Ordering::Relaxed));
+        put(obj, "cold_prefix_candidate_rows_total", self.cold_prefix_candidate_rows.load(Ordering::Relaxed));
+        put(obj, "cold_prefix_checkpoints_total", self.cold_prefix_checkpoints.load(Ordering::Relaxed));
+        put(obj, "cold_prefix_rebinds_total", self.cold_prefix_rebinds.load(Ordering::Relaxed));
+        put(obj, "cold_prefix_reused_rows_total", self.cold_prefix_reused_rows.load(Ordering::Relaxed));
         put(obj, "batched_span_logits_steps_total", self.batched_span_logits_steps.load(Ordering::Relaxed));
         put(obj, "mixed_tail_plans_total", self.mixed_tail_plans.load(Ordering::Relaxed));
         put(obj, "moe_decode_rg_passes_total", self.moe_decode_rg_passes.load(Ordering::Relaxed));

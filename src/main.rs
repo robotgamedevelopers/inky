@@ -118,6 +118,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
                     queue wait included (default 3600)
+  --cold-prefix off|shadow|on    Count or coalesce exact cold prompt prefixes (default off)
   --mixed-short-prefill-first | --no-mixed-short-prefill-first
                     favor finishing short prompts when assigning spare rows in mixed steps
   --mixed-loopcd-prefill | --no-mixed-loopcd-prefill
@@ -939,6 +940,7 @@ fn parse_serve(
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
         mixed_steps: true,
         mixed_experiments: serve::MixedStepExperiments::default(),
+        cold_prefix: serve::ColdPrefixMode::Off,
         echo_thinking: false,
     };
     let mut bind = "127.0.0.1:8090";
@@ -980,6 +982,12 @@ fn parse_serve(
             "--key-env" | "--api-key-env" => o.key = Some(read_header_key(flag, value()?, &read_key)?),
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
+            "--cold-prefix" => o.cold_prefix = match value()? {
+                "off" => serve::ColdPrefixMode::Off,
+                "shadow" => serve::ColdPrefixMode::Shadow,
+                "on" => serve::ColdPrefixMode::On,
+                _ => return Err(format!("{flag} expects off, shadow or on")),
+            },
             "--mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = true,
             "--no-mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = false,
             "--mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = true,
@@ -1554,6 +1562,16 @@ mod cli_tests {
         let serve = select(&["serve", "--lanes", "8", "--loopcd", "0"]);
         let opts = parse_serve(&serve[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, true));
+    }
+
+    #[test]
+    fn cold_prefix_modes_are_explicit_and_default_off_for_both_presets() {
+        use serve::ColdPrefixMode::{Off, On, Shadow};
+        assert_eq!(serve_args(&["--flash"]).unwrap().cold_prefix, Off);
+        assert_eq!(serve_args(&["--pro"]).unwrap().cold_prefix, Off);
+        assert_eq!(serve_args(&["--cold-prefix", "on"]).unwrap().cold_prefix, On);
+        assert_eq!(serve_args(&["--cold-prefix", "shadow"]).unwrap().cold_prefix, Shadow);
+        assert!(serve_args(&["--cold-prefix", "yes"]).is_err());
     }
 
     #[test]
