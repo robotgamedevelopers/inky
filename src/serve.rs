@@ -4062,6 +4062,7 @@ fn scheduler_with_mixed(
         live.set_batched_span_logits_steps(eng.batched_logits_steps());
         live.set_mixed_tail_plans(eng.mixed_tail_plans.get());
         let planned_at = Instant::now();
+        let prefill_step_cap = step::mixed_prefill_cap(&step_inputs, prefill_step_cap, allow_mixed && !eng.exact);
         let step_plan =
             step::plan_with_mixed(&mut planner, &step_inputs, eng.chunk, crate::blocks::BLOCK, prefill_step_cap, allow_mixed);
         match step_plan {

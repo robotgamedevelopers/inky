@@ -5,6 +5,17 @@ pub(super) const SERVE_STEP_MAX_BYPASS: u32 = 16;
 /// Default `--prefill-share`: percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait.
 pub(super) const SERVE_PREFILL_SHARE: u32 = 60;
 
+/// A decoder advances one token per mixed command, however long its prompt spans are.
+/// Shorten those spans when a wide batch of decoders is ready for its next token.
+pub(super) fn mixed_prefill_cap(inputs: &[ServeLaneInput], configured: Option<usize>, approximate_mixed: bool) -> Option<usize> {
+    const WIDE_DECODE_ROWS: usize = 16;
+    const MIXED_PROMPT_ROWS: usize = 1024;
+    configured.or_else(|| {
+        (approximate_mixed && inputs.iter().filter(|input| input.needs_decode()).nth(WIDE_DECODE_ROWS - 1).is_some())
+            .then_some(MIXED_PROMPT_ROWS)
+    })
+}
+
 /// Convenience entry point for planner tests using `planner.mixed_steps()`.
 #[cfg(test)]
 #[inline]
@@ -105,6 +116,40 @@ mod tests {
     const CHUNK: usize = 4096;
     const PREFILL_US_PER_TOKEN: u64 = 25; // synthetic: a 4096-token step is 102.4 ms
     const DECODE_STEP_US: u64 = 10_000;
+
+    #[test]
+    fn wide_mixed_prefill_slices_cover_every_position_and_advance_every_decoder() {
+        let dec = ServeLaneInput { runnable: true, n_past: 128, pf_end: 128, has_pending_decode: true };
+        let mut inputs = vec![dec; 16];
+        inputs.push(ServeLaneInput { runnable: true, n_past: 0, pf_end: 2371, has_pending_decode: false });
+        assert_eq!(mixed_prefill_cap(&inputs, None, false), None);
+        assert_eq!(mixed_prefill_cap(&inputs, Some(CHUNK), true), Some(CHUNK));
+        inputs[0].runnable = false;
+        assert_eq!(mixed_prefill_cap(&inputs, None, true), None);
+        inputs[0].runnable = true;
+
+        let mut planner = ServeStepPlanner::new(inputs.len(), SERVE_STEP_MAX_BYPASS)
+            .with_prefill_share(SERVE_PREFILL_SHARE)
+            .with_mixed_steps(true);
+        for i in 0..inputs.len() {
+            planner.on_admit(i);
+        }
+        for (start, length) in [(0, 1024), (1024, 1024), (2048, 323)] {
+            let cap = mixed_prefill_cap(&inputs, None, true);
+            let Some(ServeStepPlan::Mixed { decode, prefill }) = plan(&mut planner, &inputs, CHUNK, 64, cap) else {
+                panic!("expected both ready classes in the step")
+            };
+            assert_eq!(decode.len(), 16);
+            assert!((0..16).all(|i| decode.contains(&i)));
+            assert_eq!(prefill, [(16, start, length)]);
+            inputs[16].n_past += length;
+            for input in &mut inputs[..16] {
+                input.n_past += 1;
+            }
+            planner.complete_step();
+        }
+        assert!(!inputs[16].needs_prefill());
+    }
 
     fn prefill_tokens(plan: &ServeStepPlan) -> usize {
         match plan {
