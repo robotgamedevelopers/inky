@@ -679,6 +679,8 @@ struct ThinkBudget {
     newly_hit: bool,
     mode: u8,
     role_stopped: bool,
+    recover_cycles: bool,
+    cycle_reset_at: Option<usize>,
     answer_tokens: usize,
     /// Forced close sequence; empty means `[<|end_message|>, <|message_model|>]`.
     close: Arc<[u32]>,
@@ -868,6 +870,7 @@ struct LiveJobProgress {
     think_budget_at: Option<usize>,
     /// `ThinkBudget::forced_span`: the reply tokens the forced thinking close put in.
     think_forced_span: Option<(usize, usize)>,
+    cycle_reset_at: Option<usize>,
     /// The thinking budget the turn ran with after answer room (0 = unlimited).
     think_budget_effective: Option<usize>,
     think_cap_answer_tokens: usize,
@@ -900,6 +903,7 @@ impl Default for LiveJobProgress {
             think_budget_hit: false,
             think_budget_at: None,
             think_forced_span: None,
+            cycle_reset_at: None,
             think_budget_effective: None,
             think_cap_answer_tokens: 0,
             think_cap_tool_call: false,
@@ -1506,6 +1510,20 @@ struct Active {
     track_history: bool,
 }
 
+/// Is the next draw continuing an exact cycle of at most 128 tokens that already matched for 2,048 tokens?
+/// The history includes only this reply, so even a highly repetitive prompt cannot arm recovery.
+fn repeating_draw(reply: &[u32], next: u32) -> bool {
+    const MATCH: usize = 2048;
+    let len = reply.len();
+    if len <= MATCH || !len.is_multiple_of(64) {
+        return false;
+    }
+    let last = &reply[len - MATCH..];
+    (1..=128.min(len - MATCH)).any(|period| {
+        next == reply[len - period] && last == &reply[len - MATCH - period..len - period]
+    })
+}
+
 impl Active {
     /// The request's own prompt length. A resumed request's `pf_end` also covers the reply tokens it had sent
     /// before the scheduler preempted it (`LaneS::preempt`).
@@ -1691,6 +1709,7 @@ impl Active {
             think_budget_hit: self.think.hit_at.is_some(),
             think_budget_at: self.think.hit_at,
             think_forced_span: self.think.forced_span,
+            cycle_reset_at: self.think.cycle_reset_at,
             // Only for a turn that thought: side calls and effort-none turns stay out of the cap bookkeeping.
             think_budget_effective: (self.think.entered_think && self.think.budget > 0).then_some(self.think.budget),
             think_cap_answer_tokens: self.think.cap_answer_tokens,
@@ -1719,7 +1738,21 @@ impl Active {
     }
 
     fn commit_sampled_token(&mut self, raw_tok: u32, sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32) {
-        let tok = self.observe_drawn_token(raw_tok, sp, vocab, eos);
+        // A new model message cuts an unfinished tool without emitting it. An end marker here would instead
+        // bind a truncated call. Run once per unlimited greedy tool turn, only inside a tool or thinking block.
+        let draw = if self.think.recover_cycles
+            && self.think.cycle_reset_at.is_none()
+            && (self.think.in_think || self.tool_grammar.as_ref().is_some_and(|g| g.is_in_json()))
+            && self.think.seen > 2048 && self.think.seen.is_multiple_of(64)
+            && self.track_history && self.history.len() >= self.think.seen
+            && repeating_draw(&self.history[self.history.len() - self.think.seen..], raw_tok)
+        {
+            self.think.cycle_reset_at = Some(self.think.seen);
+            sp.msg_model
+        } else {
+            raw_tok
+        };
+        let tok = self.observe_drawn_token(draw, sp, vocab, eos);
         if self.track_history {
             self.history.push(tok);
         }
@@ -3360,6 +3393,7 @@ fn scheduler_with_mixed(
             pl: Default::default(),
         })
         .collect();
+    let recover_cycles = !eng.exact && dspark_rt.is_none() && std::env::var("INK_CYCLE_RECOVERY").as_deref() == Ok("1");
     // `INK_PROMPT_LOOKUP`: the step-level cost gate. Unused when off.
     let mut pl_gate = dspark_rt
         .filter(|rt| rt.prompt_lookup.is_some())
@@ -3680,7 +3714,8 @@ fn scheduler_with_mixed(
                         // once per request, not per round and not per emitted token
                         let draft_sampler =
                             Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                        let think = j.think_budget();
+                        let mut think = j.think_budget();
+                        think.recover_cycles = recover_cycles && j.temp == 0.0 && j.thinking_budget == 0 && j.tool_catalog.is_some();
                         let tool_grammar =
                             j.tool_catalog
                                 .as_ref()
@@ -8966,6 +9001,7 @@ fn finalize_turn_record(
     let mut think_cap_answer_tokens = 0;
     let mut think_cap_tool_call = false;
     let mut think_forced_span = None;
+    let mut cycle_reset_at = None;
     if let Some(prog) = live_prog {
         // The scheduler's counts are exact: they never count forced bridge tokens as thinking. The reply-side
         // counter only stands in for a turn the scheduler never touched.
@@ -8982,6 +9018,7 @@ fn finalize_turn_record(
         think_cap_answer_tokens = prog.think_cap_answer_tokens;
         think_cap_tool_call = prog.think_cap_tool_call;
         think_forced_span = prog.think_forced_span;
+        cycle_reset_at = prog.cycle_reset_at;
         if turn.status_code == 499 {
             if done_reached {
                 cancel_phase = Some("decode".to_string());
@@ -9015,7 +9052,9 @@ fn finalize_turn_record(
     // thread, never on the scheduler's. Any turn that generated has one, an error or a cancel included (its
     // `finish_reason` is then null); the forced thinking close is marked as the server's.
     let output = (done_reached || !turn.toks.is_empty()).then(|| {
-        let forced = think_forced_span.map(|(start, len)| (start, len, reply::SERVER_INSERTED_THINK_CLOSE));
+        let forced = think_forced_span
+            .map(|(start, len)| (start, len, reply::SERVER_INSERTED_THINK_CLOSE))
+            .or_else(|| cycle_reset_at.map(|start| (start, 1, "periodic_generation_reset")));
         reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason, forced, turn.tools.as_deref())
     });
     rec.record(crate::record::RecordEntry {
@@ -11453,6 +11492,21 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
 mod tests {
     use super::*;
     use crate::serve::block_cache::effective_pf_target;
+
+    #[test]
+    fn cycle_gate_requires_persistent_exact_repetition_and_the_matching_next_draw() {
+        for period in [1u32, 7, 54, 128] {
+            let history: Vec<u32> = (0..2304).map(|i| i % period).collect();
+            let next = 2304 % period;
+            assert!(repeating_draw(&history, next));
+            assert!(!repeating_draw(&history, next + 1000));
+            assert!(!repeating_draw(&history[..2048], next));
+            let mut broken = history;
+            broken[1024] = 10_000;
+            assert!(!repeating_draw(&broken, next));
+        }
+    }
+
 
     /// The dispatch trace fixture: the scheduler's own step pieces (`step::plan`, the serve gate,
     /// `note_fairness`, the `response.sched` transitions and `launch`) in the scheduler's order over

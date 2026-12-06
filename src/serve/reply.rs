@@ -687,6 +687,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn new_message_drops_an_unfinished_tool_without_dispatching_it_and_can_complete_a_fresh_call() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = Specials::try_from_tokenizer(&tk).unwrap();
+        let bytes = |s: &str| s.bytes().map(|b| tk.eos + 1 + u32::from(b)).collect::<Vec<_>>();
+        let mut toks = vec![sp.msg_model, sp.c_tool];
+        toks.extend(bytes(r#"{"name":"read","args":{"path":"unfinished"#));
+        let reset = toks.len();
+        toks.extend([sp.msg_model, sp.c_tool]);
+        toks.extend(bytes(r#"{"name":"read","args":{"path":"new"}}"#));
+        toks.push(sp.end);
+        let parsed = parse(&tk, &sp, &toks);
+        assert_eq!(parsed.calls, vec![("read".into(), json!({"path":"new"}))]);
+        let mut streamed = BlockStream::new("test", 1);
+        let mut deltas = toks.iter().flat_map(|&t| streamed.on_token(&tk, &sp, t)).collect::<Vec<_>>();
+        deltas.extend(streamed.close_all());
+        assert_eq!(streamed.calls, 1);
+        assert!(!deltas.join("").contains("unfinished"));
+        let out = record_output(&tk, &sp, &toks, Some("stop"), Some((reset, 1, "periodic_generation_reset")), None);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.server_inserted.unwrap()[0].start, reset);
+    }
+
+    #[test]
     fn record_output_keeps_reasoning_calls_parse_failures_and_a_cut_tool_body() {
         let tk = Tokenizer::for_byte_test();
         let sp = Specials::try_from_tokenizer(&tk).unwrap();
