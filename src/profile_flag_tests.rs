@@ -57,3 +57,20 @@ fn profile_flags_preserve_each_other_in_both_orders() {
         }
     }
 }
+
+#[test]
+fn flash_experiments_can_be_selected_together_and_removed_individually() {
+    let parse = |flags: &[&str]| {
+        let mut o = serve_args(flags).unwrap();
+        apply_ink_switches(&mut o, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        (o.guided_lookup, o.loopcd_experiment.greedy_shortlist, o.cold_prefix, o.reasoning_loop)
+    };
+    let mut args = vec!["--flash", "--draft-k", "1"];
+    assert_eq!(parse(&args), (false, false, serve::ColdPrefixMode::Off, serve::ReasoningLoopMode::Off));
+    args.extend(["--guided-lookup", "--loopcd-greedy-shortlist", "--cold-prefix", "on", "--reasoning-loop", "close"]);
+    assert_eq!(parse(&args), (true, true, serve::ColdPrefixMode::On, serve::ReasoningLoopMode::Close));
+    args.extend(["--no-loopcd-greedy-shortlist", "--reasoning-loop", "observe"]);
+    assert_eq!(parse(&args), (true, false, serve::ColdPrefixMode::On, serve::ReasoningLoopMode::Observe));
+    args.extend(["--no-guided-lookup", "--cold-prefix", "shadow"]);
+    assert_eq!(parse(&args), (false, false, serve::ColdPrefixMode::Shadow, serve::ReasoningLoopMode::Observe));
+}
