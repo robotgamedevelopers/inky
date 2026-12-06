@@ -711,6 +711,7 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 | Goodput-adaptive speculation length per lane and batch | ❌ |
 | Shared-prefix attention for many lanes, with a tensor-core cascade | ❌ |
 | M5 tensor-unit kernels for prefill, verify spans and grouped MoE | ❌ |
+| Opt-in sliding-window KV history ablation on Flash and Pro | ❌ |
 | Cross-loop KV sharing or per-loop KV precision | ❌ |
 | Adaptive loop count with continuous depth batching | ❌ |
 | Batch-aware expert-union trimming | ❌ |

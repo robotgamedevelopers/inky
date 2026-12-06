@@ -85,6 +85,7 @@ options:
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
   -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 2097152)
+  --flash | --pro   Sprint Flash or Pro preset (see README)
   --effort E        reasoning effort: low|medium|high|max|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
@@ -115,6 +116,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
+  --flash | --pro   Sprint Flash or Pro preset (see README)
   --effort E        default reasoning effort (default low)
   --thinking-budget N
                     hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
@@ -796,6 +798,33 @@ fn read_header_key(
     Ok(key)
 }
 
+/// A Sprint preset expands at its position on the command line. Route its switches
+/// through the ordinary parser so validation and feature conflicts stay identical.
+#[derive(Clone, Copy, PartialEq)]
+enum SprintTier {
+    Flash,
+    Pro,
+}
+
+impl SprintTier {
+    fn expand(self, previous: &mut Option<Self>, args: &mut Vec<&str>, serve: bool) -> Result<(), String> {
+        if previous.replace(self).is_some_and(|tier| tier != self) {
+            return Err("choose one Sprint tier: --flash or --pro".into());
+        }
+        let (effort, timeout) = match self {
+            Self::Flash => ("low", "1800"),
+            Self::Pro => ("max", "7200"),
+        };
+        if serve {
+            args.extend(["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", timeout].into_iter().rev());
+        } else {
+            args.push("--greedy");
+        }
+        args.extend(["--kv8", "-c", "196608", "-n", "65536", "--effort", effort].into_iter().rev());
+        Ok(())
+    }
+}
+
 fn parse_serve(
     args: &[String],
     default_lanes: usize,
@@ -863,16 +892,19 @@ fn parse_serve(
     let mut sparse_anchors_set = false;
     let mut sparse_min_ctx_set = false;
     let mut explicit_kv_stitch: Option<bool> = None;
-    let mut args = args.iter().map(String::as_str);
-    while let Some(flag) = args.next() {
+    let mut tier = None;
+    let mut args: Vec<_> = args.iter().rev().map(String::as_str).collect();
+    while let Some(flag) = args.pop() {
         let mut value = || {
-            args.next()
+            args.pop()
                 .filter(|value| {
                     !value.is_empty() && !value.starts_with("--") && !matches!(*value, "-m" | "-c" | "-n" | "-h")
                 })
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag {
+            "--flash" => SprintTier::Flash.expand(&mut tier, &mut args, true)?,
+            "--pro" => SprintTier::Pro.expand(&mut tier, &mut args, true)?,
             "-m" | "--model" => o.model = value()?.into(),
             "-c" | "--ctx" => o.ctx = parse_context(flag, value()?)?,
             "--bind" => bind = value()?,
@@ -1370,6 +1402,27 @@ mod cli_tests {
         assert_eq!(weak_loopcd_mismatch(&[f32::INFINITY], &[f32::INFINITY], &[f32::INFINITY]), Some(f32::INFINITY));
         assert_eq!(weak_loopcd_mismatch(&[1.0, 2.0], &[1.0], &[1.0, 2.0]), Some(f32::INFINITY));
         assert_eq!(weak_loopcd_mismatch(&[1.0], &[1.0000001], &[0.9999999]), None);
+    }
+
+    #[test]
+    fn sprint_tier_presets() {
+        for (flag, effort, secs) in [("--flash", "low", 1800), ("--pro", "max", 7200)] {
+            let server = serve_args(&[flag]).unwrap();
+            assert_eq!(server.effort, effort);
+            assert_eq!((server.ctx, server.max_tokens, server.lanes, server.queue), (196608, 65536, 24, 128));
+            assert!(server.kv8 && server.kv_stitch && !server.kv4);
+            assert_eq!(server.response_timeout, std::time::Duration::from_secs(secs));
+            for cmd in ["chat", "run"] {
+                let (_, cli) = parse_cli_args(&[cmd.into(), flag.into(), "-p".into(), "--flash".into()]).unwrap();
+                assert!(cli.kv8 && !cli.kv4 && cli.n_set);
+                assert_eq!((cli.ctx, cli.n, cli.temp), (196608, 65536, 0.0));
+                assert_eq!(cli.effort, effort);
+                assert_eq!(cli.prompt, "--flash");
+            }
+        }
+        assert_eq!(serve_args(&["--pro", "--lanes", "6"]).unwrap().lanes, 6);
+        assert!(serve_args(&["--flash", "--pro"]).is_err());
+        assert!(serve_args(&["--flash", "--exact"]).is_err());
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
@@ -2829,8 +2882,9 @@ struct Opts {
 }
 
 fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
-    let mut args = raw_args.iter().map(String::as_str);
-    let raw_cmd = args.next().unwrap_or("help");
+    let mut tier = None;
+    let mut args: Vec<_> = raw_args.iter().rev().map(String::as_str).collect();
+    let raw_cmd = args.pop().unwrap_or("help");
     if !is_known_cli_command(raw_cmd) {
         return Err(format!("unknown command {raw_cmd}\n\n{USAGE}"));
     }
@@ -2873,9 +2927,11 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
     let mut explicit_sparse_topk: Option<Option<usize>> = None;
     let mut sparse_anchors_set = false;
     let mut sparse_min_ctx_set = false;
-    while let Some(a) = args.next() {
-        let mut v = || args.next().ok_or_else(|| format!("missing value for {a}"));
+    while let Some(a) = args.pop() {
+        let mut v = || args.pop().ok_or_else(|| format!("missing value for {a}"));
         match a {
+            "--flash" if user_facing => SprintTier::Flash.expand(&mut tier, &mut args, false)?,
+            "--pro" if user_facing => SprintTier::Pro.expand(&mut tier, &mut args, false)?,
             "-m" | "--model" => o.model = v()?.into(),
             "-p" | "--prompt" => o.prompt = v()?.into(),
             "-f" | "--file" => {
