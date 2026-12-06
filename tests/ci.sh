@@ -173,7 +173,7 @@ else
 fi
 rm -f "$zero_out"
 
-chat_args=(chat -c 128 -n 1 --greedy --effort xhigh --system 'Answer concisely in Spanish.')
+chat_args=(chat -c 128 -n 1 --greedy --effort max --system 'Answer concisely in Spanish.')
 short='What color is the sky?'
 long=$(printf 'oversized %.0s' {1..256})
 prompt_count() { sed -nE 's/.*\[([0-9]+) prompt tok @.*/\1/p'; }

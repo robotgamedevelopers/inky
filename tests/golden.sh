@@ -35,7 +35,7 @@ value=$($B run --exact -c 16384 -p 'Write a function in C that reverses a singly
 echo "run greedy           $value"
 value=$($B run --exact -c 16384 -p 'Name three prime numbers.' --temp 1 --seed 7 -n 200 --effort low 2>/dev/null | shasum | cut -c1-16)
 echo "run sampled          $value"
-value=$(printf 'Say hi.\nNow say bye.\n' | $B chat --exact -c 16384 --greedy -n 120 --effort none 2>/dev/null | shasum | cut -c1-16)
+value=$(printf 'Say hi.\nNow say bye.\n' | $B chat --exact -c 16384 --greedy -n 120 --effort 0 2>/dev/null | shasum | cut -c1-16)
 echo "chat two turns       $value"
 value=$($B lanes --exact --ref ref/long.tokens -c 4096 2>&1 | tail -1)
 echo "lanes long           $value"

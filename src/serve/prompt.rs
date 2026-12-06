@@ -10,17 +10,15 @@ fn format_effort_num(v: f64) -> String {
 pub fn validate_effort(e: &str) -> Result<String, String> {
     let trimmed = e.trim();
     let v = match trimmed {
-        "none" => 0.0,
-        "minimal" => 0.1,
-        "low" => 0.2,
-        "medium" => 0.7,
-        "high" => 0.9,
-        "xhigh" | "max" => 0.99,
+        "low" => 0.0,
+        "medium" => 0.33,
+        "high" => 0.66,
+        "max" => 0.99,
         x => match x.parse::<f64>() {
             Ok(f) if f.is_finite() && (0.0..=1.0).contains(&f) => f.clamp(0.0, 0.99),
             _ => {
                 return Err(format!(
-                    "unknown effort level {trimmed:?} (expected none, minimal, low, medium, high, xhigh, max, or a number between 0 and 1)"
+                    "unknown effort level {trimmed:?} (expected low, medium, high, max, or a number between 0 and 1)"
                 ));
             }
         },

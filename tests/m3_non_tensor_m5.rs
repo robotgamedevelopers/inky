@@ -197,7 +197,7 @@ fn greedy_chat(srv: &RunningServer, messages: Value, max_tokens: u64) -> (String
         "top_p": 1.0,
         "top_k": 0,
         "seed": 42,
-        "reasoning_effort": "none",
+        "reasoning_effort": 0,
         "thinking_budget": 2,
         "max_tokens": max_tokens,
         "stream": false

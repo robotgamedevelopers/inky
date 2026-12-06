@@ -149,7 +149,7 @@ func (g *gate) serverWithFault(ctx context.Context, bin, model, dir string, lane
 	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "serve", "-m", model, "-c", "6144", "-n", "4096", "--lanes", strconv.Itoa(lanes), "--queue", strconv.Itoa(queue), "--key-env", "INKY_SERVE_TEST_KEY", "--effort", "none", "--bind", "127.0.0.1:0")
+	cmd := exec.CommandContext(ctx, bin, "serve", "-m", model, "-c", "6144", "-n", "4096", "--lanes", strconv.Itoa(lanes), "--queue", strconv.Itoa(queue), "--key-env", "INKY_SERVE_TEST_KEY", "--effort", "0", "--bind", "127.0.0.1:0")
 	cmd.Env = append(os.Environ(), "INKY_SERVE_TEST_KEY="+g.key, "INK_CHUNK=64")
 	if fault != "" {
 		cmd.Env = append(cmd.Env, "INKY_SERVE_ALLOW_FAULT_INJECTION=1", "INKY_SERVE_FAULT="+fault)

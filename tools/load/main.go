@@ -29,7 +29,7 @@ func buildBodies(n, predict, pad int) [][]byte {
 			fmt.Fprintf(&prompt, "Background note %d-%d: the system under discussion handles requests in a loop, validates each input, and logs every refusal with its reason.\n", i, k)
 		}
 		fmt.Fprintf(&prompt, "Explain how to implement %s in %s, with code, then list its failure modes.", topics[i%len(topics)], langs[(i/len(topics))%len(langs)])
-		bodies[i], _ = json.Marshal(map[string]any{"model": "inky", "max_tokens": predict, "temperature": 0.7, "reasoning_effort": "none",
+		bodies[i], _ = json.Marshal(map[string]any{"model": "inky", "max_tokens": predict, "temperature": 0.7, "reasoning_effort": 0,
 			"messages": []map[string]string{{"role": "user", "content": prompt.String()}}})
 	}
 	return bodies

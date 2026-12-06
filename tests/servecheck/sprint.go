@@ -281,7 +281,7 @@ func (g *gate) claudeHarnessMessagesLoop() error {
 		"temperature": 0.0,
 		"stream":      true,
 		"thinking":    map[string]any{"type": "enabled", "budget_tokens": 1024},
-		"output_config": map[string]any{"effort": "none"},
+		"output_config": map[string]any{"effort": "0"},
 		"system":      system,
 		"tools":       tools,
 		"messages": []map[string]any{
@@ -455,7 +455,7 @@ func (g *gate) opencodeHarnessChatLoop() error {
 		"max_tokens":       128000,
 		"seed":             4242,
 		"temperature":      0.0,
-		"reasoning_effort": "none",
+		"reasoning_effort": 0,
 		"tools":            tools,
 		"messages": []map[string]any{
 			{"role": "system", "content": "You are a tool-using assistant. Whenever the user asks about weather, immediately invoke get_weather with the requested city and do not ask follow-up questions."},
@@ -481,7 +481,7 @@ func (g *gate) opencodeHarnessChatLoop() error {
 		"max_tokens":       64,
 		"seed":             4242,
 		"temperature":      0.0,
-		"reasoning_effort": "none",
+		"reasoning_effort": 0,
 		"tools":            tools,
 		"messages": []map[string]any{
 			{"role": "system", "content": "You are a tool-using assistant. Whenever the user asks about weather, immediately invoke get_weather with the requested city and do not ask follow-up questions."},

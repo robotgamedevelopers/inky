@@ -456,7 +456,7 @@ func CompareModes(ref, cand ModeRun) (ModeComparison, error) {
 // the lowest thinking effort achieving 100% pass rate per card kind.
 func BuildEffortSweep(runs []ModeRun, effortOrder []string) EffortSweepReport {
 	if len(effortOrder) == 0 {
-		effortOrder = []string{"none", "low", "medium", "high"}
+		effortOrder = []string{"low", "medium", "high", "max"}
 	}
 	kinds := []string{KindMechanicalEdit, KindBugfix, KindMultiStepAlgorithm}
 	byEffort := make(map[string]ModeRun, len(runs))
