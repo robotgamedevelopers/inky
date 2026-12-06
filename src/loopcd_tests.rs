@@ -280,7 +280,7 @@ fn loopcd_cached_prompt_first_token_and_mixed_tie_isolation() {
 #[test]
 #[ignore = "needs the Inkling model and an M5; run this hidden-strength arm in its own process"]
 fn hidden_loopcd_verify_uses_guided_target_and_restores_prefix() {
-    crate::engine::configure_loopcd(crate::engine::LoopCdExperiment { hidden: 0.3, raw_top2: false });
+    crate::engine::configure_loopcd(crate::engine::LoopCdExperiment { hidden: 0.3, ..Default::default() });
     let model = std::env::var("INKY_MODEL").unwrap_or_else(|_| default_model());
     let eng = Engine::load_with_mode(&model, 256, crate::blocks::KvMode::Kv8, 64).unwrap();
     eng.packed_verify_head.set(true);

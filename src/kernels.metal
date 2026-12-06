@@ -1599,7 +1599,7 @@ kernel void k_gumbel(device float * A [[buffer(2)]], constant SampArgs & a [[buf
 // chunk. Stage 2: one TG of 32 * ceil(nchunks / 32) threads merges each chunk's sorted list.
 constant uint TK_C = 65;
 constant uint TK_ROW = 132;
-struct TopkCandArgs { uint logits_off, n, nchunks, part_off, out_off, pad0, pad1, pad2; };
+struct TopkCandArgs { uint logits_off, n, nchunks, part_off, out_off, candidates, pad1, pad2; };
 // Takes the logit's raw bits (loaded as uint, never as float): fast-math cannot flush a subnormal or a -0.0 in a
 // float load or register move it never sees (Emma Gemini's review).
 inline uint tk_key(uint b) {
@@ -1643,7 +1643,7 @@ kernel void k_topk_cand1(device float * A [[buffer(2)]], constant TopkCandArgs &
     const bool sb = simd_any(bad);
     if (lane == 0) sbad[sg] = sb ? 1u : 0u;
     device uint * P = (device uint *) A + a.part_off + tg * TK_ROW;
-    for (uint r = 0; r < TK_C; r++) {
+    for (uint r = 0; r < a.candidates; r++) {
         uint k = hk[0], i = hi[0];
         tk_round(k, i, sk[r & 1], si[r & 1], 8, sg, lane);
         if (tid == 0) { P[1 + 2 * r] = k; P[2 + 2 * r] = i; }
@@ -1668,13 +1668,17 @@ kernel void k_topk_cand2(device float * A [[buffer(2)]], constant TopkCandArgs &
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) { uint b = 0; for (uint s = 0; s < ntid / 32u; s++) b |= sk[1][s]; O[0] = b; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint r = 0; r < TK_C; r++) {
-        const bool has = live && p < TK_C;
+    for (uint r = 0; r < a.candidates; r++) {
+        const bool has = live && p < a.candidates;
         uint k = has ? P[1 + 2 * p] : 0u, i = has ? P[2 + 2 * p] : 0xffffffffu;
         const uint mine = i;
         tk_round(k, i, sk[r & 1], si[r & 1], ntid / 32u, sg, lane);
         if (tid == 0) { O[1 + 2 * r] = k; O[2 + 2 * r] = i; }
         if (i != 0xffffffffu && mine == i) p++;
+    }
+    if (tid == 0) {
+        if (a.candidates < TK_C) O[1 + 2 * a.candidates] = 0u; // discard any older, longer row
+        O[TK_ROW - 1] = a.candidates;
     }
 }
 

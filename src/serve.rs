@@ -1642,11 +1642,20 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
-        let (bad, top) = eng.span_topk(row);
+        let (limit, (bad, top)) = eng.span_sampling_topk(row);
+        let short = limit == crate::sampler::GREEDY_CAND;
+        if short && (!crate::engine::loopcd_experiment().greedy_shortlist || !eng.span_loopcd(row)) {
+            return Err("unexpected short GPU candidate row");
+        }
         let softcap = eng.effective_sampler_softcap(row);
-        match self.sample_topk_list(&top, eng.n_vocab, bad, softcap, sp, vocab)? {
+        match self.sample_topk_prefix(&top, eng.n_vocab, bad, softcap, sp, vocab, limit)? {
             Some(tok) => Ok(tok),
-            None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
+            None => {
+                if short {
+                    crate::engine::LOOPCD_GREEDY_SHORTLIST_FALLBACK_ROWS.fetch_add(1, Ordering::Relaxed);
+                }
+                self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab)
+            }
         }
     }
 
@@ -1671,6 +1680,7 @@ impl Active {
 
     /// One draw from a row's top-k list (`top`, in rank order, of a row of `n_vocab` logits; `bad`: the row
     /// held a non-finite logit), through the request grammar's masks. `Ok(None)`: the list cannot decide.
+    #[cfg(test)]
     fn sample_topk_list(
         &mut self,
         top: &[(f32, u32)],
@@ -1680,14 +1690,21 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<Option<u32>, &'static str> {
+        self.sample_topk_prefix(top, n_vocab, bad, softcap, sp, vocab, crate::sampler::TOPK_CAND)
+    }
+
+    fn sample_topk_prefix(
+        &mut self, top: &[(f32, u32)], n_vocab: usize, bad: bool, softcap: f32,
+        sp: &Specials, vocab: &crate::json_grammar::VocabBytes, limit: usize,
+    ) -> Result<Option<u32>, &'static str> {
         let ban = self.think.ban_token(sp);
         let Some(grammar) = &mut self.tool_grammar else {
-            return self.sampler.sample_next_from_topk(top, n_vocab, bad, ban, softcap);
+            return self.sampler.sample_filtered_prefix(top, n_vocab, bad, ban, softcap, limit, |_| true);
         };
         // Every state has a mask: a JSON body and a header mask every token, the rest only the tool marker.
         let sampled = self
             .sampler
-            .sample_next_filtered_from_topk(top, n_vocab, bad, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end))?;
+            .sample_filtered_prefix(top, n_vocab, bad, ban, softcap, limit, |id| grammar.allows_token(id, vocab, sp.end))?;
         if sampled.is_some() && grammar.is_in_masked_header() {
             // The list's first entry not banned for another reason is the row's unmasked argmax.
             let never = sp.endoftext;
@@ -2580,9 +2597,27 @@ fn overlap_host_work_step<'a>(
 
 /// Encode the GPU top-k candidate pass for each `b.lg` row whose lane samples from it; `true` per encoded row.
 fn encode_topk_rows<'a>(eng: &Engine, cb: &CmdBuf, rows: impl Iterator<Item = Option<&'a Active>>) -> Vec<bool> {
-    let want: Vec<bool> = rows.map(|a| a.is_some_and(|a| !a.job.out.cancelled() && a.uses_gpu_topk())).collect();
+    let mut eligible = 0u128;
+    let want: Vec<bool> = rows.enumerate().map(|(k, job)| {
+        let Some(a) = job else { return false };
+        if a.job.out.cancelled() || !a.uses_gpu_topk() { return false; }
+        // Masked tool headers expose a separate counter for their unfiltered winner.
+        // Keep its full-list signed-zero ordering on the existing path.
+        let masked_header = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_masked_header());
+        if eng.span_loopcd(k) && (0.0..1e-5).contains(&a.sampler.temp) && !masked_header {
+            eligible |= 1u128 << k;
+        }
+        true
+    }).collect();
     let idx: Vec<usize> = want.iter().enumerate().filter_map(|(k, &w)| w.then_some(k)).collect();
-    eng.encode_topk_spans(cb, &idx);
+    let shortlist = if crate::engine::loopcd_experiment().greedy_shortlist { eligible } else { 0 };
+    if eligible != 0 {
+        crate::engine::LOOPCD_GREEDY_ELIGIBLE_ROWS.fetch_add(u64::from(eligible.count_ones()), Ordering::Relaxed);
+        if shortlist != 0 {
+            crate::engine::LOOPCD_GREEDY_SHORTLIST_ROWS.fetch_add(u64::from(shortlist.count_ones()), Ordering::Relaxed);
+        }
+    }
+    eng.encode_topk_spans_with_shortlist(cb, &idx, shortlist);
     want
 }
 
@@ -7862,6 +7897,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("output_tokens".into(), json!(output_tokens)),
         ("loopcd_default_omega".into(), json!(cx.loopcd_omega)),
         ("loopcd_hidden_strength".into(), json!(crate::engine::loopcd_experiment().hidden)),
+        ("loopcd_greedy_shortlist".into(), json!(crate::engine::loopcd_experiment().greedy_shortlist)),
         ("loopcd_raw_top2".into(), json!(crate::engine::loopcd_experiment().raw_top2)),
         ("recommended_working_set_bytes".into(), json!(cx.budget.recommended_working_set_bytes)),
         ("model_bytes".into(), json!(cx.budget.model_bytes)),
@@ -8112,6 +8148,9 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     // Raw top-two requires a guided decode and positive logit softcap; default omega
     // zero can still produce dispatches via a nonzero per-request override.
     put(&mut obj, "loopcd_logits_blends_total", crate::engine::LOOPCD_LOGITS_BLENDS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_eligible_rows_total", crate::engine::LOOPCD_GREEDY_ELIGIBLE_ROWS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_shortlist_rows_total", crate::engine::LOOPCD_GREEDY_SHORTLIST_ROWS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_shortlist_fallback_rows_total", crate::engine::LOOPCD_GREEDY_SHORTLIST_FALLBACK_ROWS.load(Ordering::Relaxed));
     put(&mut obj, "loopcd_raw_top2_blends_total", crate::engine::LOOPCD_RAW_TOP2_BLENDS.load(Ordering::Relaxed));
     put(&mut obj, "loopcd_hidden_blends_total", crate::engine::LOOPCD_HIDDEN_BLENDS.load(Ordering::Relaxed));
     put(&mut obj, "messages_thinking_echoed_total", messages::THINKING_ECHOED.load(Ordering::Relaxed));
@@ -15868,6 +15907,7 @@ mod tests {
                 "mixed_short_prefill_changed_steps_total": 0,
                 "loopcd_default_omega": 0.0,
                 "loopcd_hidden_strength": 0.0,
+                "loopcd_greedy_shortlist": false,
                 "loopcd_raw_top2": false,
                 "recommended_working_set_bytes": b.recommended_working_set_bytes,
                 "model_bytes": b.model_bytes,

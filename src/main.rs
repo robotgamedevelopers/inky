@@ -98,6 +98,7 @@ options:
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-greedy-shortlist | --no-loopcd-greedy-shortlist  try four exact candidates on guided greedy rows
   --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -135,6 +136,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-greedy-shortlist | --no-loopcd-greedy-shortlist  try four exact candidates on guided greedy rows
   --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
@@ -316,7 +318,7 @@ fn parse_loopcd_hidden(flag: &str, value: &str) -> Result<f32, String> {
 fn loopcd_experiment_defaults() -> Result<engine::LoopCdExperiment, String> {
     let hidden = std::env::var("INK_EXPERIMENT_LOOPCD_HIDDEN").ok()
         .map(|s| parse_loopcd_hidden("INK_EXPERIMENT_LOOPCD_HIDDEN", &s)).transpose()?.unwrap_or(0.0);
-    Ok(engine::LoopCdExperiment { hidden, raw_top2: engine::switches::env("INK_LOOPCD_RAW_TOP2") })
+    Ok(engine::LoopCdExperiment { hidden, raw_top2: engine::switches::env("INK_LOOPCD_RAW_TOP2"), greedy_shortlist: false })
 }
 
 /// Parse a share in [0, 1] with at most two decimals into a percent.
@@ -993,6 +995,8 @@ fn parse_serve(
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(flag, value()?)?,
+            "--loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = true,
+            "--no-loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = false,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1571,6 +1575,16 @@ mod cli_tests {
         }
         assert!(serve_args(&["--reasoning-loop"]).is_err());
         assert!(serve_args(&["--reasoning-loop", "restart"]).is_err());
+    }
+
+    #[test]
+    fn greedy_shortlist_is_opt_in_and_overrideable() {
+        for tier in ["--flash", "--pro"] {
+            assert!(!serve_args(&[tier]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(serve_args(&[tier, "--loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(serve_args(&["--loopcd-greedy-shortlist", tier]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(!serve_args(&[tier, "--loopcd-greedy-shortlist", "--no-loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
+        }
     }
 
     #[test]
@@ -3201,6 +3215,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(a, v()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(a, v()?)?,
+            "--loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = true,
+            "--no-loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = false,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--max-lanes" => o.max_lanes = Some(parse_usize_positive(a, v()?)?),
