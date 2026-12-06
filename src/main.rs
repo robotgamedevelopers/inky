@@ -98,7 +98,7 @@ options:
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
-  --loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
+  --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
 
@@ -118,9 +118,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
                     queue wait included (default 3600)
-  --mixed-short-prefill-first
+  --mixed-short-prefill-first | --no-mixed-short-prefill-first
                     favor finishing short prompts when assigning spare rows in mixed steps
-  --mixed-loopcd-prefill
+  --mixed-loopcd-prefill | --no-mixed-loopcd-prefill
                     allow plain decode beside the early prefill of a LoopCD request
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
@@ -135,7 +135,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --swa-window N    lossy sliding attention horizon, including the current token (1..=1024, default 1024)
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
-  --loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
+  --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
                     max bytes per segment before rotating to .1 (default 104857600); larger rows are dropped
@@ -150,9 +150,9 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --dspark-markov-shortlist N
                     greedy Markov-only proposal over 2..256 trained-prior tokens (requires a neural --dspark GGUF)
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
-  --prompt-lookup   draft from the current request's token history (default off)
-  --lookup-min3     require a suffix match of at least three tokens with --prompt-lookup
-  --packed-verify-head  batch speculative LM-head projections; requires a draft source and MPP
+  --prompt-lookup | --no-prompt-lookup   draft from the current request's token history (default off)
+  --lookup-min3 | --no-lookup-min3   require a suffix match of at least three tokens with --prompt-lookup
+  --packed-verify-head | --no-packed-verify-head   batch speculative LM-head projections; requires a draft source and MPP
   --draft-k N       draft tokens per verify step (default 3; max 4 with DSpark, 8 with lookup alone)
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
@@ -588,7 +588,7 @@ fn apply_ink_switches(
     }
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
-    o.prompt_lookup |= ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))?;
+    o.prompt_lookup |= ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))? && !o.suppress_lookup_env;
     if o.lookup_min3 && !o.prompt_lookup {
         return Err("--lookup-min3 requires --prompt-lookup".into());
     }
@@ -855,16 +855,25 @@ impl SprintTier {
         if previous.replace(self).is_some_and(|tier| tier != self) {
             return Err("choose one Sprint tier: --flash or --pro".into());
         }
-        let (effort, timeout) = match self {
-            Self::Flash => ("low", "600"),
-            Self::Pro => ("max", "7200"),
+        let (common, server): (&[&str], &[&str]) = match self {
+            Self::Flash => (
+                &["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
+                  "--loopcd", "0.5", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
+                &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
+                  "--swa-window", "1024", "--prompt-lookup", "--lookup-min3", "--packed-verify-head",
+                  "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"],
+            ),
+            Self::Pro => (
+                &["--kv8", "-c", "196608", "-n", "65536", "--effort", "max"],
+                &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "3600"],
+            ),
         };
         if serve {
-            args.extend(["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", timeout].into_iter().rev());
+            args.extend(server.iter().rev().copied());
         } else {
             args.push("--greedy");
         }
-        args.extend(["--kv8", "-c", "196608", "-n", "65536", "--effort", effort].into_iter().rev());
+        args.extend(common.iter().rev().copied());
         Ok(())
     }
 }
@@ -908,6 +917,7 @@ fn parse_serve(
         dspark_markov_shortlist: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
+        suppress_lookup_env: false,
         lookup_min3: false,
         packed_verify_head: false,
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
@@ -972,7 +982,9 @@ fn parse_serve(
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
             "--mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = true,
+            "--no-mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = false,
             "--mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = true,
+            "--no-mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = false,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--q8-four-outputs" => o.q8_four_outputs = Some(true),
@@ -986,6 +998,7 @@ fn parse_serve(
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(flag, value()?)?,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
+            "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
             "--record-max-bytes" => o.record_max_bytes = parse_u64_positive(flag, value()?)?,
             "--spill-dir" => o.spill_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1006,9 +1019,22 @@ fn parse_serve(
                 }
                 o.dspark_markov_shortlist = Some(n);
             }
-            "--prompt-lookup" => o.prompt_lookup = true,
+            "--prompt-lookup" => {
+                o.prompt_lookup = true;
+                o.suppress_lookup_env = false;
+            }
+            "--no-prompt-lookup" => {
+                o.prompt_lookup = false;
+                o.suppress_lookup_env = true;
+                o.lookup_min3 = false;
+                if o.dspark.is_none() {
+                    o.packed_verify_head = false;
+                }
+            }
             "--lookup-min3" => o.lookup_min3 = true,
+            "--no-lookup-min3" => o.lookup_min3 = false,
             "--packed-verify-head" => o.packed_verify_head = true,
+            "--no-packed-verify-head" => o.packed_verify_head = false,
             "--draft-k" => o.draft_k = parse_draft_k(flag, value()?)?,
             "--full-attn-budget" => o.full_attn_budget = Some(parse_full_attn_budget(flag, value()?)?),
             "--sparse-topk" => explicit_sparse_topk = Some(Some(parse_sparse_topk(flag, value()?)?)),
@@ -1495,7 +1521,7 @@ mod cli_tests {
 
     #[test]
     fn sprint_tier_presets() {
-        for (flag, effort, numeric, secs) in [("--flash", "low", "0", 600), ("--pro", "max", "0.99", 7200)] {
+        for (flag, effort, numeric, secs) in [("--flash", "low", "0", 600), ("--pro", "max", "0.99", 3600)] {
             let server = serve_args(&[flag]).unwrap();
             assert_eq!(server.effort, effort);
             assert_eq!(serve::validate_effort(&server.effort).unwrap(), numeric);
@@ -1513,6 +1539,40 @@ mod cli_tests {
         assert_eq!(serve_args(&["--pro", "--lanes", "6"]).unwrap().lanes, 6);
         assert!(serve_args(&["--flash", "--pro"]).is_err());
         assert!(serve_args(&["--flash", "--exact"]).is_err());
+    }
+
+    #[test]
+    fn flash_matches_measured_flags_and_accepts_overrides() {
+        let flash = serve_args(&["--flash"]).unwrap();
+        assert_eq!(flash.swa_window, 1024);
+        assert_eq!((flash.loopcd_omega, flash.loopcd_experiment.hidden), (0.5, 0.3));
+        assert!(flash.loopcd_experiment.raw_top2 && flash.q8_four_outputs == Some(true));
+        assert!(flash.prompt_lookup && flash.lookup_min3 && flash.packed_verify_head);
+        assert_eq!(flash.draft_k, 4);
+        assert!(flash.mixed_experiments.short_prefill_first && flash.mixed_experiments.loopcd_prefill);
+
+        let pro = serve_args(&["--pro"]).unwrap();
+        assert_eq!((pro.loopcd_omega, pro.loopcd_experiment.hidden), (0.0, 0.0));
+        assert!(!pro.prompt_lookup && !pro.packed_verify_head && pro.q8_four_outputs.is_none());
+        assert!(!pro.mixed_experiments.short_prefill_first && !pro.mixed_experiments.loopcd_prefill);
+
+        let mut custom = serve_args(&["--flash", "-c", "131072", "--effort", "medium", "--loopcd", "0",
+            "--loopcd-hidden", "0", "--no-loopcd-raw-top2", "--no-q8-four-outputs", "--no-prompt-lookup",
+            "--no-mixed-short-prefill-first", "--no-mixed-loopcd-prefill"]).unwrap();
+        apply_ink_switches(&mut custom, |name| if name == "INK_PROMPT_LOOKUP" {
+            Ok("1".to_owned())
+        } else {
+            Err(std::env::VarError::NotPresent)
+        }).unwrap();
+        assert_eq!((custom.ctx, custom.effort.as_str()), (131072, "medium"));
+        assert_eq!((custom.loopcd_omega, custom.loopcd_experiment.hidden), (0.0, 0.0));
+        assert!(!custom.loopcd_experiment.raw_top2 && custom.q8_four_outputs == Some(false));
+        assert!(!custom.prompt_lookup && !custom.lookup_min3 && !custom.packed_verify_head);
+        assert!(!custom.mixed_experiments.short_prefill_first && !custom.mixed_experiments.loopcd_prefill);
+        let lookup = serve_args(&["--flash", "--no-lookup-min3", "--no-packed-verify-head"]).unwrap();
+        assert!(lookup.prompt_lookup && !lookup.lookup_min3 && !lookup.packed_verify_head);
+        let pro_lookup = serve_args(&["--pro", "--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
+        assert!(pro_lookup.prompt_lookup && pro_lookup.lookup_min3 && pro_lookup.packed_verify_head);
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
@@ -3119,6 +3179,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(a, v()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(a, v()?)?,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
+            "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--max-lanes" => o.max_lanes = Some(parse_usize_positive(a, v()?)?),
             "--ref" => o.reference = v()?.into(),
             "-q" => o.quiet = true,

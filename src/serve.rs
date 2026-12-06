@@ -132,6 +132,7 @@ pub struct ServeOpts {
     /// two M5 timing pairs, `=1` opts in); with
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
+    pub suppress_lookup_env: bool,
     pub lookup_min3: bool,
     pub packed_verify_head: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
@@ -20877,6 +20878,7 @@ mod tests {
             dspark_markov_shortlist: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
+            suppress_lookup_env: false,
             lookup_min3: false,
             packed_verify_head: false,
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
