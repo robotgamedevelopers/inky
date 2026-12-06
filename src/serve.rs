@@ -138,6 +138,7 @@ pub struct ServeOpts {
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
     pub suppress_lookup_env: bool,
+    pub guided_lookup: bool,
     pub lookup_min3: bool,
     pub packed_verify_head: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
@@ -553,6 +554,10 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "enabled": true,
         "verify_steps": steps,
         "matched_lanes": matched,
+        "guided_lookup": pl.guided_lookup,
+        "guided_lookup_rounds": ld(&pl.guided_lookup_rounds),
+        "guided_lookup_bonus_rows": ld(&pl.guided_lookup_bonus_rows),
+        "guided_lookup_accepted": ld(&pl.guided_lookup_accepted),
         "min_lookup_order": pl.min_order,
         "short_match_skips": ld(&pl.short_match_skips),
         "matches_per_step": if steps > 0 { matched as f64 / steps as f64 } else { 0.0 },
@@ -576,6 +581,10 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
 
 struct PromptLookupTelemetry {
     min_order: usize,
+    guided_lookup: bool,
+    guided_lookup_rounds: AtomicU64,
+    guided_lookup_bonus_rows: AtomicU64,
+    guided_lookup_accepted: AtomicU64,
     short_match_skips: AtomicU64,
     /// Verify batches that ran with prompt lookup.
     steps: AtomicU64,
@@ -612,6 +621,10 @@ impl PromptLookupTelemetry {
     fn new(min_order: usize) -> Self {
         Self {
             min_order,
+            guided_lookup: false,
+            guided_lookup_rounds: AtomicU64::new(0),
+            guided_lookup_bonus_rows: AtomicU64::new(0),
+            guided_lookup_accepted: AtomicU64::new(0),
             short_match_skips: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             matched_lanes: AtomicU64::new(0),
@@ -1339,6 +1352,46 @@ fn grammar_verify_round(
     Ok(out)
 }
 
+/// Draw from a canonical adaptive row which has already been softcapped. An unmasked
+/// GPU-gumbel lane normally draws before rewriting tool markers; preserve that order.
+fn guided_greedy_draw(
+    sampler: &mut Sampler, think: &ThinkBudget, grammar: Option<&mut crate::json_grammar::ToolCallGrammar>,
+    row: &[f32], sp: &Specials, vocab: &crate::json_grammar::VocabBytes,
+) -> Result<u32, &'static str> {
+    assert!(sampler.greedy());
+    if sampler.uses_gpu_gumbel() && !grammar.as_ref().is_some_and(|g| g.is_constrained()) {
+        sampler.sample_next_with_ban_and_softcap(row, think.ban_token(sp), 0.0)
+    } else {
+        sample_cpu_row(sampler, think, grammar, row, 0.0, sp, vocab)
+    }
+}
+
+/// Advance the working grammar and thinking budget exactly as decode commits the first
+/// draw. A rewrite, stop, or incorrect proposal cannot supply the prefix for a bonus.
+fn guided_bonus_eligible(
+    first: u32, draft: u32, think: &mut ThinkBudget, mut grammar: Option<&mut crate::json_grammar::ToolCallGrammar>,
+    sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32,
+) -> bool {
+    if first != draft {
+        return false;
+    }
+    let drawn = match grammar.as_mut() {
+        Some(g) if !think.is_forcing() => g.committed_token(first),
+        _ => first,
+    };
+    let observed = think.observe_eos(drawn, sp, eos);
+    if observed != first || stop_tokens(sp, eos).contains(&observed) {
+        return false;
+    }
+    if think.is_forcing() {
+        return false;
+    }
+    if let Some(g) = grammar {
+        g.observe_token(observed, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
+    }
+    true
+}
+
 /// Apply the prompt-lookup [`CostGate`](crate::prompt_lookup::CostGate) to a planned verify step: verify at
 /// the gate's `k` (never above the planner's), or decode when expected acceptance does not pay for the rows.
 /// A planned fallback passes through untouched. `rates` follows the planned lanes' order.
@@ -1604,6 +1657,17 @@ impl Active {
                     && self.history.last() == Some(&tok)
             }
         }
+    }
+
+    /// A guided lookup can commit at most two draws and retains both positions.
+    fn guided_lookup_ok(&self, max_ctx: usize) -> bool {
+        self.job.loopcd_omega > 0.0
+            && self.sampler.greedy()
+            && self.n_past >= self.pf_end
+            && self.pending.is_some()
+            && self.think.draft_ok(1)
+            && self.job.max.saturating_sub(self.gen) >= 2
+            && max_ctx.saturating_sub(self.n_past.saturating_add(1)) >= 2
     }
 
     /// Whether the next token may come from a DSpark draft or a GPU Gumbel draw, neither of which can apply a
@@ -4987,6 +5051,13 @@ fn scheduler_with_mixed(
                     let draft_sc = ds_rt.draft_softcap();
                     // `INK_PROMPT_LOOKUP`: sync each lane's n-gram index and classify the lane, per lane.
                     let mut pl_props: Vec<Option<crate::prompt_lookup::Proposal>> = Vec::new();
+                    // The pilot verifies a single greedy lane one draft at a time. Independent
+                    // canonical decode rows preserve strong-prefix KV for each weak pass.
+                    let guided_pilot = ds_rt.prompt_lookup.as_ref().is_some_and(|pl| pl.guided_lookup)
+                        && ds_rt.drafter.is_none()
+                        && need_dec.len() == 1
+                        && lanes[need_dec[0]].job.as_ref().is_some_and(|a| a.guided_lookup_ok(eng.max_ctx));
+                    let lookup_k = if guided_pilot { ds_rt.draft_k.min(1) } else { ds_rt.draft_k };
                     let dispatch = if let Some(pl_tel) = &ds_rt.prompt_lookup {
                         let mut roles = Vec::with_capacity(need_dec.len());
                         // Each lane's recent acceptance when it drafts, for the cost gate.
@@ -4995,14 +5066,14 @@ fn scheduler_with_mixed(
                             let l = &mut lanes[i];
                             let a = l.job.as_ref().unwrap();
                             let p0 = a.n_past;
-                            let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
+                            let role = if a.n_past < a.pf_end || a.pending.is_none() || (a.job.loopcd_omega != 0.0 && !guided_pilot) {
                                 PlLaneRole::Blocker
                             } else {
                                 // A masked tool header or JSON body drafts too: its drafts are verified under the grammar mask.
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
-                                let think_ok = a.think.draft_ok(ds_rt.draft_k);
+                                let think_ok = a.think.draft_ok(lookup_k);
                                 if think_ok && rem_tokens >= 2 {
-                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k).filter(|proposal| {
+                                    let prop = l.pl.propose(a.job.seq, &a.history, lookup_k).filter(|proposal| {
                                         if proposal.order >= pl_tel.min_order {
                                             return true;
                                         }
@@ -5024,7 +5095,7 @@ fn scheduler_with_mixed(
                             pl_rates.push(None);
                             roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role });
                         }
-                        let d = plan_prompt_lookup_step(&roles, ds_rt.draft_k, eng.verify_row_capacity(), eng.hgemm);
+                        let d = plan_prompt_lookup_step(&roles, lookup_k, eng.verify_row_capacity(), eng.hgemm);
                         let d = gate_prompt_lookup_step(d, &pl_rates, pl_gate.as_mut().expect("prompt lookup has a cost gate"), pl_tel);
                         if let DecodeStepDispatch::FallbackDecode { reason, .. } = &d {
                             match reason {
@@ -5222,8 +5293,20 @@ fn scheduler_with_mixed(
                                         .map(|(&i, &(p0, _, _))| Span { lane: &lanes[i].lane, p0, t: 1 + k })
                                         .collect();
                                     let began = Instant::now();
-                                    let cb = eng.gpu.cmd();
-                                    if eng.try_encode_verify(&cb, &spans, k).is_err() {
+                                    // This reference pilot saves at most one scheduler turn on acceptance.
+                                    // Both target rows still execute a complete canonical adaptive decode.
+                                    let mut cb = eng.gpu.cmd();
+                                    let prepared = if guided_pilot {
+                                        debug_assert!(k == 1 && matches!(kinds.as_slice(), [SpecKind::Lookup { .. }]));
+                                        eng.record_verify_keep(&spans, k).map(|()| {
+                                            let lane = &lanes[v_lanes[0]];
+                                            let omega = lane.job.as_ref().unwrap().job.loopcd_omega;
+                                            eng.encode_decode_with_omegas(&cb, &[Span { lane: &lane.lane, p0: spans[0].p0, t: 1 }], true, false, &[omega]);
+                                        })
+                                    } else {
+                                        eng.try_encode_verify(&cb, &spans, k)
+                                    };
+                                    if prepared.is_err() {
                                         // Capacity or precondition fallback: release draft blocks and fall back cleanly.
                                         {
                                             let mut pools = eng.block_pool().borrow_mut();
@@ -5258,12 +5341,46 @@ fn scheduler_with_mixed(
                                             &mut cache,
                                             metrics,
                                         );
-                                        if let Err(wait_err) = wait_committed_step_bounded(
-                                            &cb,
-                                            "verify",
-                                            health.gpu_step_timeout(),
-                                            Some(&health),
-                                        ) {
+                                        let mut wait = wait_committed_step_bounded(&cb, "verify", health.gpu_step_timeout(), Some(&health));
+                                        let mut guided_decision = None;
+                                        let mut guided_rows = 1;
+                                        let mut bonus_header_draw = None;
+                                        if guided_pilot && wait.is_ok() {
+                                            let pl = ds_rt.prompt_lookup.as_ref().unwrap();
+                                            pl.guided_lookup_rounds.fetch_add(1, Ordering::Relaxed);
+                                            eng.commit_sketch_updates_for(&cb);
+                                            let l = &mut lanes[v_lanes[0]];
+                                            let a = l.job.as_mut().unwrap();
+                                            eng.keep_guided_lookup_row(&l.lane, 0);
+                                            let mut think = a.think.clone();
+                                            let first = guided_greedy_draw(&mut a.sampler, &think, a.tool_grammar.as_mut(), &eng.span_logits(0), &sp, &vocab_bytes);
+                                            let mut grammar = a.tool_grammar.clone();
+                                            let draft = proposals[0].2.tokens[0];
+                                            let mut decision = first.map(|t| vec![t]);
+                                            if let Ok(t) = first {
+                                                if guided_bonus_eligible(t, draft, &mut think, grammar.as_mut(), &sp, &vocab_bytes, tk.eos)
+                                                    && !a.job.out.cancelled()
+                                                {
+                                                    // Mutable Metal descriptors and activation storage are shared by
+                                                    // the two encodes. Start the bonus only after the anchor is terminal.
+                                                    cb = eng.gpu.cmd();
+                                                    eng.encode_decode_with_omegas(&cb, &[Span { lane: &l.lane, p0: proposals[0].0 + 1, t: 1 }], true, false, &[a.job.loopcd_omega]);
+                                                    cb.commit();
+                                                    wait = wait_committed_step_bounded(&cb, "guided lookup bonus", health.gpu_step_timeout(), Some(&health));
+                                                    guided_rows += 1;
+                                                    if wait.is_ok() {
+                                                        pl.guided_lookup_bonus_rows.fetch_add(1, Ordering::Relaxed);
+                                                        eng.keep_guided_lookup_row(&l.lane, 1);
+                                                        let header_before = grammar.as_ref().filter(|g| g.is_in_masked_header()).map(|g| g.header_masked());
+                                                        decision = guided_greedy_draw(&mut a.sampler, &think, grammar.as_mut(), &eng.span_logits(0), &sp, &vocab_bytes)
+                                                            .map(|bonus| vec![t, bonus]);
+                                                        bonus_header_draw = header_before.zip(grammar.as_ref()).map(|(n, g)| g.header_masked() > n);
+                                                    }
+                                                }
+                                            }
+                                            guided_decision = Some(decision.map_err(String::from));
+                                        }
+                                        if let Err(wait_err) = wait {
                                             let msg = match wait_err {
                                                 GpuWaitError::Terminal(msg) => msg,
                                                 GpuWaitError::NonTerminalTimeout(msg) => {
@@ -5362,7 +5479,9 @@ fn scheduler_with_mixed(
                                         });
                                         let mut span_decisions: Vec<Result<Vec<u32>, String>> =
                                             Vec::with_capacity(v_lanes.len());
-                                        if all_gpu_reject {
+                                        if let Some(decision) = guided_decision {
+                                            span_decisions.push(decision);
+                                        } else if all_gpu_reject {
                                             // Draft logits are laid out per span only when a drafter-q span needs them.
                                             let any_stoch = v_lanes.iter().zip(&kinds).any(|(&i, &kind)| {
                                                 !kind.onehot() && !lanes[i].job.as_ref().unwrap().sampler.greedy()
@@ -5522,7 +5641,7 @@ fn scheduler_with_mixed(
                                             verify_charge = Some(step_time.total());
                                         }
                                         live.step(StepPhase::Verify, step_time.total(), false);
-                                        live.rows(StepPhase::Verify, v_lanes.len() * (1 + k));
+                                        live.rows(StepPhase::Verify, if guided_pilot { guided_rows } else { v_lanes.len() * (1 + k) });
                                         health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
@@ -5547,6 +5666,11 @@ fn scheduler_with_mixed(
                                                         .saturating_sub(a.gen)
                                                         .min(eng.max_ctx.saturating_sub(p0 + 1));
                                                     for &raw_tok in &raw_emitted {
+                                                        if final_emitted.len() == 1 {
+                                                            if let (Some(refused), Some(g)) = (bonus_header_draw, a.tool_grammar.as_mut()) {
+                                                                g.note_header_draw(refused);
+                                                            }
+                                                        }
                                                         // A round verifies without the grammar's masks: a
                                                         // misplaced tool marker is rewritten here, and the
                                                         // round then stops (`obs != raw_tok`).
@@ -5558,7 +5682,7 @@ fn scheduler_with_mixed(
                                                         // span had its later drafts verified without the mask: stop
                                                         // there. A lane verified under the grammar (`json_lanes`) keeps
                                                         // its whole round.
-                                                        let entered_mask = !json_lanes[si] && !a.next_token_unmasked();
+                                                        let entered_mask = !guided_pilot && !json_lanes[si] && !a.next_token_unmasked();
                                                         if obs != raw_tok
                                                             || a.think.loop_close_pending()
                                                             || stop.contains(&obs)
@@ -5642,6 +5766,9 @@ fn scheduler_with_mixed(
                                                             l.pl.record(n_acc_final, k);
                                                         }
                                                         let acc = n_acc_final as u64;
+                                                        if guided_pilot {
+                                                            pl.guided_lookup_accepted.fetch_add(acc, Ordering::Relaxed);
+                                                        }
                                                         match kinds[si] {
                                                             SpecKind::Lookup { order } => {
                                                                 pl.matched_lanes.fetch_add(1, Ordering::Relaxed);
@@ -11480,7 +11607,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             o.draft_k,
             eng.verify_row_capacity()
         );
-        let pl = Arc::new(PromptLookupTelemetry::new(lookup_order));
+        let pl = Arc::new(PromptLookupTelemetry { guided_lookup: o.guided_lookup, ..PromptLookupTelemetry::new(lookup_order) });
         Some(DsparkRuntime {
             drafter: None,
             draft_k: o.draft_k,
@@ -21081,6 +21208,7 @@ mod tests {
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
             suppress_lookup_env: false,
+            guided_lookup: false,
             lookup_min3: false,
             packed_verify_head: false,
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
@@ -21331,6 +21459,121 @@ mod tests {
         a.commit_sampled_token(sp.c_tool, sp, &vocab, tk.eos);
         assert!(a.tool_grammar.as_ref().unwrap().is_in_json());
         a
+    }
+
+    #[test]
+    fn guided_lookup_requires_two_reply_and_context_slots() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let mut a = json_lane(&tk, &sp, 0.0, 7);
+        a.job.loopcd_omega = 0.5;
+        a.pending = Some(sp.c_tool);
+        a.pf_end = 8;
+        a.n_past = 8;
+        a.job.max = 10;
+        a.gen = 8;
+        assert!(a.guided_lookup_ok(11));
+        assert!(!a.guided_lookup_ok(10));
+        a.gen = 9;
+        assert!(!a.guided_lookup_ok(11));
+        a.gen = 8;
+        a.n_past = 7;
+        assert!(!a.guided_lookup_ok(11));
+        a.n_past = 8;
+        a.sampler = Sampler::new(0.9, 0, 1.0, 0.0, 7);
+        assert!(!a.guided_lookup_ok(11));
+    }
+
+    #[test]
+    fn guided_lookup_greedy_masks_stop_and_bonus_match_two_decode_draws() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let open = tk.encode("{", false)[0];
+        let quote = tk.encode("\"", false)[0];
+        let mut anchor = vec![-4.0; tk.vocab_len()];
+        let mut bonus = anchor.clone();
+        anchor[sp.end as usize] = 100.0;
+        anchor[open as usize] = 60.0;
+        bonus[sp.end as usize] = 100.0;
+        bonus[quote as usize] = 59.0;
+
+        let mut plain = json_lane(&tk, &sp, 0.0, 7);
+        let want_first = plain.sample_cpu_token(&anchor, 0.0, &sp, &vocab).unwrap();
+        plain.commit_sampled_token(want_first, &sp, &vocab, tk.eos);
+        let want_bonus = plain.sample_cpu_token(&bonus, 0.0, &sp, &vocab).unwrap();
+
+        let mut pilot = json_lane(&tk, &sp, 0.0, 7);
+        let mut grammar = pilot.tool_grammar.clone();
+        let mut think = pilot.think.clone();
+        let first = guided_greedy_draw(&mut pilot.sampler, &think, grammar.as_mut(), &anchor, &sp, &vocab).unwrap();
+        assert_eq!((first, want_first), (open, open));
+        assert!(!guided_bonus_eligible(first, quote, &mut think, grammar.as_mut(), &sp, &vocab, tk.eos));
+        assert!(guided_bonus_eligible(first, open, &mut think, grammar.as_mut(), &sp, &vocab, tk.eos));
+        assert_eq!(guided_greedy_draw(&mut pilot.sampler, &think, grammar.as_mut(), &bonus, &sp, &vocab).unwrap(), want_bonus);
+        assert_eq!(want_bonus, quote);
+        assert!(!guided_bonus_eligible(tk.eos, tk.eos, &mut think, None, &sp, &vocab, tk.eos));
+
+        // These are post-softcap adaptive logits. A second tanh would collapse both large
+        // values to the same float, making the smaller id win.
+        let mut peaked = vec![-4.0; tk.vocab_len()];
+        peaked[1] = 100.0;
+        peaked[2] = 101.0;
+        let mut sampler = Sampler::new(0.0, 0, 1.0, 1.0, 0);
+        assert_eq!(guided_greedy_draw(&mut sampler, &think, None, &peaked, &sp, &vocab), Ok(2));
+        let recapped: Vec<_> = peaked.iter().map(|x| x.tanh()).collect();
+        assert_eq!(guided_greedy_draw(&mut sampler, &think, None, &recapped, &sp, &vocab), Ok(1));
+    }
+
+    /// Compare the actual served greedy token stream, finish reason and receipts on the
+    /// same GGUF. A dormant flag or a probe that never matches is a failed parity gate.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF and an authorized M5 inference window"]
+    fn guided_lookup_matches_canonical_adaptive_decode_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        let run = |enabled| {
+            let eng = Engine::load(&model, 2048);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(2);
+            eng.reserve_loopcd_weak(1);
+            eng.init_serve_block_pools(1u64 << 30, 1);
+            let tk = Tokenizer::load(&eng.g);
+            eng.set_never_token(tk.endoftext());
+            let sp = test_sp(&tk);
+            let mut prompt = vec![sp.msg_user, sp.c_text];
+            prompt.extend(tk.encode("Copy exactly with no commentary: red green blue red green blue red green blue red green blue red green blue", false));
+            prompt.extend([sp.end, sp.msg_model, sp.c_text]);
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(1, 1, TEST_HANG_GUARD);
+            let (out, events) = job_events();
+            jtx.send(Job::new(1, Instant::now(), prompt, 48, 0.0, 0, 1.0, 7, 0, 0.5, 0, out, admission.try_acquire().unwrap())).unwrap();
+            let collector = std::thread::spawn(move || {
+                let mut tokens = Vec::new();
+                loop {
+                    match events.recv_timeout(Duration::from_secs(120)).unwrap() {
+                        Ev::Tok(t) => tokens.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { reason, .. } => { drop(jtx); return (tokens, reason); }
+                        Ev::Err(e) | Ev::Failed(e) => panic!("guided lookup parity request failed: {e}"),
+                    }
+                }
+            });
+            let pl = Arc::new(PromptLookupTelemetry { guided_lookup: enabled, ..PromptLookupTelemetry::new(1) });
+            let rt = DsparkRuntime {
+                drafter: None, draft_k: 1, pl_row_cost: 0.0, prompt_lookup: Some(pl.clone()),
+                telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(1, Some(pl.clone()))),
+            };
+            scheduler(&eng, &tk, sp, 1, jrx, Arc::new(AtomicUsize::new(0)), &Mutex::new(Counters::new(Instant::now())),
+                ServeBlockCache::new(), None, None, Arc::new(SchedulerHealth::new(Instant::now())),
+                Arc::new(LiveCounters::default()), Some(&rt), step::SERVE_PREFILL_SHARE, None, None);
+            (collector.join().unwrap(), pl)
+        };
+        let (reference, inactive) = run(false);
+        let (candidate, active) = run(true);
+        assert_eq!(reference, candidate);
+        assert_eq!(inactive.guided_lookup_rounds.load(Ordering::Relaxed), 0);
+        assert!(active.guided_lookup_accepted.load(Ordering::Relaxed) > 0, "fixture must actually accept a guided proposal");
+        assert_eq!(active.guided_lookup_accepted.load(Ordering::Relaxed), active.guided_lookup_bonus_rows.load(Ordering::Relaxed));
     }
 
     /// The grammar's verdict on every token: two grammars in the same state agree everywhere.
@@ -26597,7 +26840,7 @@ mod tests {
             json!({"accept_len_hist":[0,5,0,7,4,0,0,0,0],"acceptance_rate":0.65625,"accepted":42,"blocked_fallbacks":0,
                 "dspark_fallback_lanes":0,"enabled":true,"filler_accepted":0,"filler_lanes":5,"json_accepted":0,"json_lanes":0,
                 "match_len_hist":[0,9,0,2,0,3,0,0,2],"matched_lanes":16,"matches_per_step":1.7777777777777777,
-                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9,"min_lookup_order":1,"short_match_skips":0}),
+                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9,"min_lookup_order":1,"short_match_skips":0,"guided_lookup":false,"guided_lookup_rounds":0,"guided_lookup_bonus_rows":0,"guided_lookup_accepted":0}),
             "gate off: the prompt_lookup counters as at db68d85"
         );
 

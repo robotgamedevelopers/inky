@@ -7615,6 +7615,27 @@ impl Engine {
         Ok(())
     }
 
+    /// Preserve the completed canonical decode row for the single-lane guided lookup
+    /// transaction. Row 1 can then use row 0's strong recurrent state and KV history.
+    /// Call only after the command buffer for this row completed successfully.
+    pub(crate) fn keep_guided_lookup_row(&self, lane: &Lane, row: usize) {
+        let keep = self.verify_keep.borrow();
+        let g = keep.as_ref().expect("guided lookup requires a verify transaction");
+        assert!(g.spans.len() == 1 && g.t == 2 && row < g.t);
+        assert!(std::ptr::eq(g.spans[0].lane, lane));
+        assert!(self.span_loopcd(0), "guided lookup must use adaptive target logits");
+        lane.with_cs_buf(|buf, off, len| {
+            assert_eq!(len, g.stride * 4);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (buf.contents().as_ptr() as *const u8).add(off),
+                    (g.cs.contents().as_ptr() as *mut u8).add(row * len),
+                    len,
+                );
+            }
+        });
+    }
+
     /// Fallible speculative verify step: checks arena row capacity (`spans.len() * (1 + k) <= lg_rows`),
     /// span lengths, distinct non-tiered lanes, and Layer 2/3 block/KV preconditions BEFORE allocating
     /// snapshots or encoding GPU work.

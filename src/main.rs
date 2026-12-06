@@ -154,6 +154,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     greedy Markov-only proposal over 2..256 trained-prior tokens (requires a neural --dspark GGUF)
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --prompt-lookup | --no-prompt-lookup   draft from the current request's token history (default off)
+  --guided-lookup | --no-guided-lookup   try one lookup draft on a solitary greedy adaptive LoopCD lane
   --lookup-min3 | --no-lookup-min3   require a suffix match of at least three tokens with --prompt-lookup
   --packed-verify-head | --no-packed-verify-head   batch speculative LM-head projections; requires a draft source and MPP
   --draft-k N       draft tokens per verify step (default 3; max 4 with DSpark, 8 with lookup alone)
@@ -592,6 +593,9 @@ fn apply_ink_switches(
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
     o.prompt_lookup |= ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))? && !o.suppress_lookup_env;
+    if o.guided_lookup && (!o.prompt_lookup || o.dspark.is_some()) {
+        return Err("--guided-lookup requires --prompt-lookup without --dspark".into());
+    }
     if o.lookup_min3 && !o.prompt_lookup {
         return Err("--lookup-min3 requires --prompt-lookup".into());
     }
@@ -922,6 +926,7 @@ fn parse_serve(
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
         suppress_lookup_env: false,
+        guided_lookup: false,
         lookup_min3: false,
         packed_verify_head: false,
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
@@ -1034,11 +1039,14 @@ fn parse_serve(
             "--no-prompt-lookup" => {
                 o.prompt_lookup = false;
                 o.suppress_lookup_env = true;
+                o.guided_lookup = false;
                 o.lookup_min3 = false;
                 if o.dspark.is_none() {
                     o.packed_verify_head = false;
                 }
             }
+            "--guided-lookup" => o.guided_lookup = true,
+            "--no-guided-lookup" => o.guided_lookup = false,
             "--lookup-min3" => o.lookup_min3 = true,
             "--no-lookup-min3" => o.lookup_min3 = false,
             "--packed-verify-head" => o.packed_verify_head = true,
@@ -1637,6 +1645,21 @@ mod cli_tests {
         assert!(lookup.prompt_lookup && !lookup.lookup_min3 && !lookup.packed_verify_head);
         let pro_lookup = serve_args(&["--pro", "--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
         assert!(pro_lookup.prompt_lookup && pro_lookup.lookup_min3 && pro_lookup.packed_verify_head);
+    }
+
+    #[test]
+    fn guided_lookup_is_explicit_and_needs_lookup_only_runtime() {
+        let parse = |args: &[&str]| {
+            let mut opts = serve_args(args)?;
+            apply_ink_switches(&mut opts, |_| Err(std::env::VarError::NotPresent))?;
+            Ok::<_, String>(opts.guided_lookup)
+        };
+        assert!(!parse(&["--flash"]).unwrap());
+        assert!(parse(&["--flash", "--guided-lookup"]).unwrap());
+        assert!(!parse(&["--flash", "--guided-lookup", "--no-guided-lookup"]).unwrap());
+        assert!(!parse(&["--flash", "--guided-lookup", "--no-prompt-lookup"]).unwrap());
+        assert!(parse(&["--pro", "--guided-lookup"]).is_err());
+        assert!(parse(&["--flash", "--dspark", "draft.gguf", "--guided-lookup"]).is_err());
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
