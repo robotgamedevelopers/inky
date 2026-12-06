@@ -188,7 +188,15 @@ func runMerge(files []string, refName, kv8Name, hardware, model, outJSON, outMD 
 	}
 	var sweep *EffortSweepReport
 	if len(fp16Runs) > 1 {
-		s := BuildEffortSweep(fp16Runs, []string{"none", "low", "medium", "high"})
+		// Older saved runs retain their original effort labels on merge.
+		var order []string
+		for _, run := range fp16Runs {
+			if run.ReasoningEffort == "none" || run.ReasoningEffort == "minimal" || run.ReasoningEffort == "xhigh" {
+				order = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+				break
+			}
+		}
+		s := BuildEffortSweep(fp16Runs, order)
 		sweep = &s
 	}
 	report := FullReport{

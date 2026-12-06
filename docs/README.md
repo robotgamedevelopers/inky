@@ -161,7 +161,7 @@ cargo build --release
 ./target/release/inky bench -f prompt.txt -n 256  # prefill + decode throughput
 ```
 Options: `--exact` (lossless and fully deterministic; omit for the default fast, lossy mode, which makes no determinism guarantee),
-`--effort none|minimal|low|medium|high|xhigh`, `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
+`--effort low|medium|high|max` (0, 0.33, 0.66, 0.99 respectively), `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
 `--hide-thinking`, `--raw`, `--loopcd OMEGA` (0 to 4, starting with the first output token),
 `-m model.gguf` (default: LM Studio's Inkling-2-Mini Q4_K_M). Requires macOS with Metal 4
 (M5 neural accelerators are used for prefill GEMMs and prefill attention).

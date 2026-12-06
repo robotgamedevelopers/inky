@@ -1691,7 +1691,7 @@ impl Active {
             think_budget_hit: self.think.hit_at.is_some(),
             think_budget_at: self.think.hit_at,
             think_forced_span: self.think.forced_span,
-            // Only for a turn that thought: side calls and effort-none turns stay out of the cap bookkeeping.
+            // Only for a turn that thought: side calls and turns without thinking stay out of the cap bookkeeping.
             think_budget_effective: (self.think.entered_think && self.think.budget > 0).then_some(self.think.budget),
             think_cap_answer_tokens: self.think.cap_answer_tokens,
             think_cap_tool_call: self.think.cap_tool_call,
@@ -13014,7 +13014,7 @@ mod tests {
         // tokenizer.chat_template in Inkling-2-Mini-Q4_K_M.gguf emits a named header
         // and end_message for every text part, then one end_sampling for each turn.
         let golden = concat!(
-            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|>",
             "<|message_model|>writer<|content_text|>one<|end_message|>",
             "<|message_model|>writer<|content_text|><|end_message|>",
             "<|message_model|>writer<|content_text|>two<|end_message|>",
@@ -13051,7 +13051,7 @@ mod tests {
             {"role":"assistant","content":expected_content},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test_1_0","content":"ok"}]}
         ]});
-        let prompt = cx.tk.encode(&format!("<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|>{wire}<|message_tool|>lookup<|content_text|>ok<|end_message|>"), true);
+        let prompt = cx.tk.encode(&format!("<|message_system|><|content_text|>Thinking effort level: 0.33<|end_message|>{wire}<|message_tool|>lookup<|content_text|>ok<|end_message|>"), true);
         for stream in [false, true] {
             let mut req = req.clone();
             req["stream"] = json!(stream);
@@ -13653,7 +13653,7 @@ mod tests {
                 tk: Arc::new(Tokenizer::for_test()),
                 sp,
                 jobs: jtx,
-                effort: "none".into(),
+                effort: "0".into(),
                 max_tokens: 64,
                 thinking_budget: 0,
                 think_cap: Default::default(),
@@ -15195,17 +15195,17 @@ mod tests {
             (
                 "one user message",
                 json!({"reasoning_effort": "high", "messages": [{"role": "user", "content": "Hi."}]}),
-                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi.<|end_message|>",
+                "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>Hi.<|end_message|>",
             ),
             (
                 "system then user",
                 json!({"reasoning_effort": "medium", "messages": [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Hi."}]}),
-                "<|message_system|><|content_text|>Be terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hi.<|end_message|>",
+                "<|message_system|><|content_text|>Be terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.33<|end_message|><|message_user|><|content_text|>Hi.<|end_message|>",
             ),
             (
                 "only a system message",
                 json!({"reasoning_effort": "low", "messages": [{"role": "system", "content": "Be terse."}]}),
-                "<|message_system|><|content_text|>Be terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>",
+                "<|message_system|><|content_text|>Be terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
             ),
             (
                 "effort zero",
@@ -15224,7 +15224,7 @@ mod tests {
                     {"role": "assistant", "content": "4", "reasoning_content": "Simple sum."},
                     {"role": "user", "content": "And 3+3?"}
                 ]}),
-                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_thinking|>Simple sum.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
+                "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_thinking|>Simple sum.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
             ),
             (
                 "assistant without reasoning",
@@ -15233,7 +15233,7 @@ mod tests {
                     {"role": "assistant", "content": "4"},
                     {"role": "user", "content": "And 3+3?"}
                 ]}),
-                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
+                "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
             ),
             (
                 "tools, call by id, result",
@@ -15253,7 +15253,7 @@ mod tests {
                         {"role": "user", "content": "Thanks."}
                     ]
                 }),
-                "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Run a shell command & return its output <stdout>.\",\"name\":\"run_shell\",\"parameters\":{\"properties\":{\"cmd\":{\"description\":\"the command\",\"type\":\"string\"},\"timeout\":{\"default\":1.0,\"type\":\"number\"}},\"required\":[\"cmd\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"noop\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are an agent.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>List files.<|end_message|><|message_model|><|content_thinking|>Use ls.<|end_message|><|message_model|>run_shell<|content_invoke_tool_json|>{\"name\":\"run_shell\",\"args\":{\"cmd\":\"ls -la\",\"timeout\":2.5}}<|end_message|><|content_model_end_sampling|><|message_tool|>run_shell<|content_text|>a.go\nb.go<|end_message|><|message_user|><|content_text|>Thanks.<|end_message|>",
+                "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Run a shell command & return its output <stdout>.\",\"name\":\"run_shell\",\"parameters\":{\"properties\":{\"cmd\":{\"description\":\"the command\",\"type\":\"string\"},\"timeout\":{\"default\":1.0,\"type\":\"number\"}},\"required\":[\"cmd\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"noop\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are an agent.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>List files.<|end_message|><|message_model|><|content_thinking|>Use ls.<|end_message|><|message_model|>run_shell<|content_invoke_tool_json|>{\"name\":\"run_shell\",\"args\":{\"cmd\":\"ls -la\",\"timeout\":2.5}}<|end_message|><|content_model_end_sampling|><|message_tool|>run_shell<|content_text|>a.go\nb.go<|end_message|><|message_user|><|content_text|>Thanks.<|end_message|>",
             ),
             (
                 "two calls, empty content, tool by name",
@@ -15271,7 +15271,7 @@ mod tests {
                     ]
                 }),
                 // serde_json BTreeMap canonicalizes nested object keys deterministically (shared across OpenAI & Anthropic APIs).
-                "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"read\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Read two files.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.go\"}}<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"Path\":\"b.go\",\"path\":\"b.go\",\"z\":{\"a\":\"é ü 日本 é \\\"q\\\" <tag>\",\"b\":[1,2.0,{\"x\":true,\"y\":null}]}}}<|end_message|><|content_model_end_sampling|><|message_tool|>read<|content_text|>package a<|end_message|><|message_tool|>read<|content_text|>package b<|end_message|>",
+                "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"read\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>Read two files.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.go\"}}<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"Path\":\"b.go\",\"path\":\"b.go\",\"z\":{\"a\":\"é ü 日本 é \\\"q\\\" <tag>\",\"b\":[1,2.0,{\"x\":true,\"y\":null}]}}}<|end_message|><|content_model_end_sampling|><|message_tool|>read<|content_text|>package a<|end_message|><|message_tool|>read<|content_text|>package b<|end_message|>",
             ),
             (
                 "content parts and empty strings",
@@ -15280,7 +15280,7 @@ mod tests {
                     {"role": "assistant", "content": ""},
                     {"role": "user", "content": ""}
                 ]}),
-                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Part one.<|end_message|><|message_user|><|content_text|>Part two.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|><|end_message|>",
+                "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>Part one.<|end_message|><|message_user|><|content_text|>Part two.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|><|end_message|>",
             ),
             (
                 "assistant with a name",
@@ -15289,7 +15289,7 @@ mod tests {
                     {"role": "assistant", "name": "helper", "content": "Hello."},
                     {"role": "user", "content": "Bye."}
                 ]}),
-                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi.<|end_message|><|message_model|>helper<|content_text|>Hello.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Bye.<|end_message|>",
+                "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|><|message_user|><|content_text|>Hi.<|end_message|><|message_model|>helper<|content_text|>Hello.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Bye.<|end_message|>",
             ),
         ];
         for (name, req, want) in cases {
@@ -16263,8 +16263,8 @@ mod tests {
         );
         assert_eq!(
             effort_of(base(json!({"thinking": {"type": "disabled"}}))),
-            Some("none".into()),
-            "thinking off is effort none"
+            Some("0".into()),
+            "thinking off is effort zero"
         );
         assert_eq!(
             effort_of(base(json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}))),
@@ -16278,13 +16278,13 @@ mod tests {
             effort_of(base(json!({"thinking": {"type": "enabled", "budget_tokens": 32000}}))),
             Some("high".into())
         );
-        assert_eq!(effort_of(base(json!({"thinking": {"type": "enabled", "budget_tokens": 0}}))), Some("none".into()));
+        assert_eq!(effort_of(base(json!({"thinking": {"type": "enabled", "budget_tokens": 0}}))), Some("0".into()));
         // an explicit effort field wins over the budget, wherever it sits
         assert_eq!(
             effort_of(base(
-                json!({"output_config": {"effort": "xhigh"}, "thinking": {"type": "enabled", "budget_tokens": 1024}})
+                json!({"output_config": {"effort": "max"}, "thinking": {"type": "enabled", "budget_tokens": 1024}})
             )),
-            Some("xhigh".into())
+            Some("max".into())
         );
         assert_eq!(effort_of(base(json!({"effort": "max", "thinking": {"type": "disabled"}}))), Some("max".into()));
         // budget boundaries, both sides of every cut
@@ -16307,6 +16307,10 @@ mod tests {
         // malformed effort settings refuse (400 at the handler), never a silent fallback
         let refuses = |r: Value| anthropic_to_openai(&r).is_err();
         assert!(refuses(base(json!({"effort": "ultra"}))), "an unknown effort level must not become 0.9 in effort_num");
+        for alias in ["none", "minimal", "xhigh"] {
+            assert!(refuses(base(json!({"output_config": {"effort": alias}}))));
+            assert!(prompt::request_effort(&json!({"reasoning_effort": alias}), "low").is_err());
+        }
         assert!(refuses(base(json!({"effort": ""}))), "an empty effort level");
         assert!(refuses(base(json!({"effort": 5}))), "a non-string effort must not be dropped");
         assert!(refuses(base(json!({"output_config": {"effort": true}}))), "a non-string output_config effort");
@@ -16330,7 +16334,7 @@ mod tests {
         let tk = Tokenizer::for_test();
         let sp = test_sp(&tk);
         let a = anthropic_to_openai(&base(json!({"thinking": {"type": "disabled"}}))).unwrap();
-        let chat = json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": "Hi"}]});
+        let chat = json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": "Hi"}]});
         assert_eq!(
             render(&tk, &sp, &a, "high").unwrap(),
             render(&tk, &sp, &chat, "high").unwrap(),
@@ -16339,9 +16343,9 @@ mod tests {
         let a = anthropic_to_openai(&base(json!({"thinking": {"type": "enabled", "budget_tokens": 32000}}))).unwrap();
         let chat = json!({"reasoning_effort": "high", "messages": [{"role": "user", "content": "Hi"}]});
         assert_eq!(
-            render(&tk, &sp, &a, "none").unwrap(),
-            render(&tk, &sp, &chat, "none").unwrap(),
-            "a large budget must render the high effort line even under a none serve default"
+            render(&tk, &sp, &a, "0").unwrap(),
+            render(&tk, &sp, &chat, "0").unwrap(),
+            "a large budget must render the high effort line even under an effort-zero serve default"
         );
     }
 
@@ -21899,7 +21903,7 @@ mod tests {
         });
         let golden = concat!(
             "<|message_system|><|content_text|>Follow repository conventions.<|end_message|>",
-            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
             "<|message_user|><|content_text|>Inspect the project.<|end_message|>",
             "<|message_model|><|content_thinking|>Let me read Cargo.toml first.<|end_message|>",
             "<|message_model|><|content_text|>Checking manifest.<|end_message|>",
@@ -21968,7 +21972,7 @@ mod tests {
                 }),
                 concat!(
                     "<|message_system|><|content_text|>Be exact.<|end_message|>",
-                    "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+                    "<|message_system|><|content_text|>Thinking effort level: 0.66<|end_message|>",
                     "<|message_user|><|content_text|>Give two notes.<|end_message|>",
                     "<|message_model|><|content_text|>First note.<|end_message|>",
                     "<|message_model|><|content_text|><|end_message|>",
@@ -22008,7 +22012,7 @@ mod tests {
                 }),
                 concat!(
                     "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Look up weather.\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>",
-                    "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|>",
+                    "<|message_system|><|content_text|>Thinking effort level: 0.33<|end_message|>",
                     "<|message_user|><|content_text|>Weather in Boston?<|end_message|>",
                     "<|message_model|><|content_thinking|>Need weather tool.<|end_message|>",
                     "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Boston\"}}<|end_message|>",
@@ -22318,7 +22322,7 @@ mod tests {
         //
         // Exact reproduction on `git checkout f3e062fb45528c1c5f38ebfee36f1b21b449e7fb`:
         //   Start `inky serve -m ~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf \
-        //          -c 4096 --lanes 2 --queue 2 --effort none --bind 127.0.0.1:18099` (add `--kv8` for the KV8 digest),
+        //          -c 4096 --lanes 2 --queue 2 --effort 0 --bind 127.0.0.1:18099` (add `--kv8` for the KV8 digest),
         //   submit sequential `POST /v1/chat/completions` (`temperature: 0.0, top_p: 1.0, max_tokens: 96, seed: 0`)
         //   for `r1` (`p1_long`), `r2` (`p1_long` + assistant `r1` + `"Add 9 to that integer. Reply with ONLY the integer."`),
         //   and `r3` (`p2_code`), then compute `SHA-256(serde_json::to_string(&records))` over the alphabetical-key
@@ -22367,7 +22371,7 @@ mod tests {
             let client = std::thread::spawn(move || {
                 let admission = AdmissionGate::new(2, 2, TEST_HANG_GUARD);
                 let run_req = |seq: u64, req: Value| -> (String, String, usize, usize, usize) {
-                    let toks = render(&tk_c, &sp, &req, "none").unwrap();
+                    let toks = render(&tk_c, &sp, &req, "0").unwrap();
                     let (out, events) = job_events();
                     jtx.send(Job::new(
                         seq,
@@ -22400,12 +22404,12 @@ mod tests {
 
                 let (c1, rsn1, p1, g1, ch1) = run_req(
                     1,
-                    json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p1_long}]}),
+                    json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": p1_long}]}),
                 );
                 let (c2, rsn2, p2, g2, ch2) = run_req(
                     2,
                     json!({
-                        "reasoning_effort": "none",
+                        "reasoning_effort": 0,
                         "messages": [
                             {"role": "user", "content": p1_long},
                             {"role": "assistant", "content": c1.clone(), "reasoning_content": rsn1.clone()},
@@ -22415,7 +22419,7 @@ mod tests {
                 );
                 let (c3, rsn3, p3, g3, ch3) = run_req(
                     3,
-                    json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": p2_code}]}),
+                    json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": p2_code}]}),
                 );
                 drop(jtx);
 
@@ -22524,14 +22528,14 @@ mod tests {
         let needle_2b = "\n        let role = if role == \"developer\" { \"system\" } else { role };\n";
         let q1 = "\n\nFrom `src/serve/prompt.rs` above, reproduce the exact 4-line `pub(super) enum RenderError` declaration verbatim, starting with `pub(super) enum RenderError` (omit `#[derive(Debug)]`). Reply with ONLY those raw Rust lines and no markdown fences.";
         let q2 = "\n\nFrom `render_limited` in `src/serve/prompt.rs` above, reproduce the exact single Rust `let role = if role == \"developer\" ...;` statement verbatim. Reply with ONLY that single raw Rust line and no markdown fences.";
-        let q3_left = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"xhigh\" map to? Reply concisely.";
+        let q3_left = "\n\nBased ONLY on `validate_effort` at the top of this file, what exact number does \"medium\" map to and what exact number does \"max\" map to? Reply concisely.";
 
         let pfx_a = "Card A task context: review prompt rendering.\nFile `src/serve/prompt.rs`:\n";
         let base_a = render(
             &tk,
             &sp,
-            &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{q1}")}]}),
-            "none",
+            &json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{q1}")}]}),
+            "0",
         )
         .unwrap();
 
@@ -22540,16 +22544,16 @@ mod tests {
             let ref_toks = render(
                 &tk,
                 &sp,
-                &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{question}")}]}),
-                "none",
+                &json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": format!("{pfx_a}{file_text}{question}")}]}),
+                "0",
             )
             .unwrap();
             loop {
                 let mut cand = render(
                     &tk,
                     &sp,
-                    &json!({"reasoning_effort": "none", "messages": [{"role": "user", "content": format!("{pfx}{file_text}{question}")}]}),
-                    "none",
+                    &json!({"reasoning_effort": 0, "messages": [{"role": "user", "content": format!("{pfx}{file_text}{question}")}]}),
+                    "0",
                 )
                 .unwrap();
                 if open_content {

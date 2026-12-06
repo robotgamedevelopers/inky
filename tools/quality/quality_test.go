@@ -370,7 +370,7 @@ func TestRunCLILiveAndMergeWithMockServers(t *testing.T) {
 		"-cards", cardsPath,
 		"-url", "http://fp16.local",
 		"-name", "fp16",
-		"-efforts", "none,high",
+		"-efforts", "low,high",
 		"-out-json", fp16SweepJSON,
 	}, func(string) string { return "" }, client, newFakeClock(), &stdout, &stderr)
 	if code != 0 {
@@ -407,7 +407,7 @@ func TestRunCLILiveAndMergeWithMockServers(t *testing.T) {
 		"-cards", cardsPath,
 		"-ref-url", "http://fp16.local",
 		"-kv8-url", "http://kv8.local",
-		"-efforts", "none,high",
+		"-efforts", "low,high",
 	}, func(string) string { return "" }, client, newFakeClock(), &stdout, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), "--kv8-url") {
 		t.Fatalf("expected exit 2 rejecting --kv8-url with multiple --efforts, got code=%d stderr=%q", code, stderr.String())

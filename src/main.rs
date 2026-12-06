@@ -85,7 +85,7 @@ options:
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
   -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 2097152)
-  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (chat/run default low)
+  --effort E        reasoning effort: low|medium|high|max|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
   --top-p P, --top-k K, --seed S
@@ -613,33 +613,8 @@ fn parse_top_p(flag: &str, value: &str) -> Result<f32, String> {
     Ok(top_p)
 }
 
-fn effort_value(e: &str) -> Result<f64, String> {
-    let trimmed = e.trim();
-    match trimmed {
-        "none" => Ok(0.0),
-        "minimal" => Ok(0.1),
-        "low" => Ok(0.2),
-        "medium" => Ok(0.7),
-        "high" => Ok(0.9),
-        "xhigh" | "max" => Ok(0.99),
-        _ => {
-            let v: f64 = trimmed.parse().map_err(|_| {
-                format!(
-                    "--effort must be none|minimal|low|medium|high|xhigh|max or a finite number in [0, 1], got {e:?}"
-                )
-            })?;
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(format!(
-                    "--effort must be none|minimal|low|medium|high|xhigh|max or a finite number in [0, 1], got {e:?}"
-                ));
-            }
-            Ok(v.clamp(0.0, 0.99))
-        }
-    }
-}
-
 fn parse_effort(flag: &str, value: &str) -> Result<String, String> {
-    let _ = effort_value(value).map_err(|e| e.replacen("--effort", flag, 1))?;
+    serve::validate_effort(value).map_err(|e| format!("{flag}: {e}"))?;
     Ok(value.trim().to_string())
 }
 
@@ -904,7 +879,6 @@ fn parse_serve(
             "--lanes" => o.lanes = parse_usize(flag, value()?)?,
             "--effort" => {
                 let v = value()?;
-                serve::validate_effort(v)?;
                 o.effort = parse_effort(flag, v)?;
             }
             "-n" => {
@@ -2193,12 +2167,9 @@ mod cli_tests {
 
         // --effort accepts named tiers and finite [0, 1] numbers, rejecting NaN, typos, and out-of-range floats
         for (eff, rendered) in [
-            ("none", "0"),
-            ("minimal", "0.1"),
-            ("low", "0.2"),
-            ("medium", "0.7"),
-            ("high", "0.9"),
-            ("xhigh", "0.99"),
+            ("low", "0"),
+            ("medium", "0.33"),
+            ("high", "0.66"),
             ("max", "0.99"),
             ("0", "0"),
             ("0.5", "0.5"),
@@ -2208,7 +2179,7 @@ mod cli_tests {
             assert_eq!(effort_str(&o.effort), rendered);
             assert!(serve_args(&["--effort", eff]).is_ok());
         }
-        for bad_eff in ["nan", "NaN", "inf", "-inf", "-0.1", "1.01", "meduim", "hig", "turbo"] {
+        for bad_eff in ["none", "minimal", "xhigh", "nan", "NaN", "inf", "-inf", "-0.1", "1.01", "meduim", "hig", "turbo"] {
             assert!(cli(&["run", "--effort", bad_eff]).is_err(), "CLI accepted bad --effort {bad_eff}");
             assert!(serve_args(&["--effort", bad_eff]).is_err(), "serve accepted bad --effort {bad_eff}");
         }
@@ -3068,12 +3039,7 @@ fn parse() -> (String, Opts) {
 
 /// reasoning effort as rendered by the GGUF chat template
 fn effort_str(e: &str) -> String {
-    let v = effort_value(e).expect("validated --effort");
-    if v == 0.0 {
-        "0".into()
-    } else {
-        format!("{v}")
-    }
+    serve::validate_effort(e).expect("validated --effort")
 }
 
 /// One message of the chat template as tokens: the template's own control tokens by id, and `text` as plain text.

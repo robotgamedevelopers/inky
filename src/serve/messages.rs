@@ -230,13 +230,13 @@ pub(super) fn anthropic_effort(req: &Value) -> Result<Option<String>, String> {
     let th_obj = th.as_object().ok_or("thinking must be an object")?;
     if let Some(v) = th_obj.get("effort").filter(|v| !v.is_null()) { return Ok(Some(field(v)?)); }
     match th_obj.get("type").and_then(Value::as_str) {
-        Some("disabled") => Ok(Some("none".into())),
+        Some("disabled") => Ok(Some("0".into())),
         Some("adaptive") => Ok(None),
         Some("enabled") => {
             let b = th_obj.get("budget_tokens").filter(|v| !v.is_null()).ok_or("thinking budget_tokens is required when thinking is enabled")?;
             let b = b.as_u64().ok_or("thinking budget_tokens must be a non-negative integer")?;
             match b {
-                0 => Ok(Some("none".into())),
+                0 => Ok(Some("0".into())),
                 1..=1023 => Err(format!("thinking budget_tokens {b} is under Anthropic's 1024 minimum")),
                 1024..=4095 => Ok(Some("low".into())),
                 4096..=16383 => Ok(Some("medium".into())),

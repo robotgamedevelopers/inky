@@ -34,7 +34,7 @@ cd tools/quality && go run . \
   -cards ../../tests/quality/cards.jsonl \
   -url http://127.0.0.1:18921 \
   -name fp16 \
-  -efforts none,low,medium,high \
+  -efforts low,medium,high,max \
   -temp 0 -seed 42
 ```
 

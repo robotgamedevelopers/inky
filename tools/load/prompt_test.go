@@ -26,7 +26,7 @@ func oldPrompt(i, pad int) (string, int) {
 
 func oldBody(i, predict, pad int) []byte {
 	p, _ := oldPrompt(i, pad)
-	b, err := json.Marshal(map[string]any{"model": "inky", "max_tokens": predict, "temperature": 0.7, "reasoning_effort": "none",
+	b, err := json.Marshal(map[string]any{"model": "inky", "max_tokens": predict, "temperature": 0.7, "reasoning_effort": 0,
 		"messages": []map[string]string{{"role": "user", "content": p}}})
 	if err != nil {
 		panic(err)

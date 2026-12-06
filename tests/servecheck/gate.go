@@ -85,7 +85,7 @@ func toolCallRequestBody(stream bool) (string, error) {
 		"max_tokens":       128,
 		"seed":             4242,
 		"temperature":      0.0,
-		"reasoning_effort": "none",
+		"reasoning_effort": 0,
 		"stream":           stream,
 	}
 	b, err := json.Marshal(payload)
@@ -376,7 +376,7 @@ func (g *gate) toolGrammarConstrainedSampling() error {
 			"temperature":      1.0,
 			"top_p":            0.95,
 			"top_k":            64,
-			"reasoning_effort": "none",
+			"reasoning_effort": 0,
 			"stream":           stream,
 		}
 		rawBody, err := json.Marshal(payload)
@@ -441,7 +441,7 @@ func (g *gate) disconnectMidThinking() error {
 	ctx, cancel := context.WithTimeout(g.ctx, 60*time.Second)
 	defer cancel()
 	// Solo seeded reference before the disconnect trial (same 1-lane server guarantees exact lane reuse).
-	refBody := `{"messages":[{"role":"user","content":"What is 17 times 23? Answer with only the integer."}],"max_tokens":32,"seed":9001,"temperature":0.8,"reasoning_effort":"none","stream":false}`
+	refBody := `{"messages":[{"role":"user","content":"What is 17 times 23? Answer with only the integer."}],"max_tokens":32,"seed":9001,"temperature":0.8,"reasoning_effort":0,"stream":false}`
 	ref, err := g.sampleReply(refBody, false, nil)
 	if err != nil {
 		return fmt.Errorf("solo reference before mid-thinking disconnect: %w", err)

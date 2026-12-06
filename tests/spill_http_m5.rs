@@ -206,7 +206,7 @@ fn send_chat_greedy(srv: &RunningServer, messages: Value, max_tokens: u64) -> Ch
         "top_p": 1.0,
         "top_k": 0,
         "seed": 42,
-        "reasoning_effort": "none",
+        "reasoning_effort": 0,
         "thinking_budget": 2,
         "max_tokens": max_tokens,
         "stream": false
@@ -368,7 +368,7 @@ fn m5_http_spill_eviction_restart_branching_and_corrupt_fallback_match_cold() {
             "messages": short_unrelated,
             "temperature": 0.0,
             "seed": 7,
-            "reasoning_effort": "none",
+            "reasoning_effort": 0,
             "thinking_budget": 2,
             "max_tokens": 16,
             "stream": false
@@ -593,7 +593,7 @@ fn m5_http_spill_sigkill_mid_write_restart_preserves_exact_outputs() {
                     ],
                     "temperature": 0.0,
                     "seed": 42,
-                    "reasoning_effort": "none",
+                    "reasoning_effort": 0,
                     "thinking_budget": 2,
                     "max_tokens": 4,
                     "stream": false
