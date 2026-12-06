@@ -2,11 +2,17 @@
 
 > The engine's full guide, written by its original author, Eris, for [inkling](https://github.com/Eriskii/erisinky), with the program renamed inky. Results measured on real card work are in [PERFORMANCE.md](PERFORMANCE.md), the design for many lanes is [DESIGN.md](DESIGN.md), and the work in progress is [ROADMAP.md](ROADMAP.md).
 
+## Sprint presets
+
+On main after v3.0.4, `inky serve`, `inky run` and `inky chat` select Flash by default. On the v3.0.4 release, use `--flash` explicitly. Flash uses a 196,608-token context, low effort and a ten-minute server response timeout. Pro currently uses the same context, max effort and a one-hour server response timeout. Select Pro with `--pro`. Each tier can be tuned independently. The [v3.0.4 results](releases/v3.0.4.md) describe the Flash features and the measured card rate.
+
+Place overrides after a named preset. For example, `inky serve --pro -c 131072 --effort high` changes Pro's context and effort. `inky serve --flash --loopcd 0 --loopcd-hidden 0` lets Flash requests use prompt lookup without LoopCD guidance. Use `--no-prompt-lookup` to disable lookup and its dependent options. On main, `--no-preset` selects the underlying fast configuration. Explicit `--exact`, `--kv4`, `--kv-disk` and `--no-mpp` configurations keep their own behavior when no tier is named.
+
 ## Target hardware and tuning
 
 **The target is the Apple M5 Max MacBook Pro with 128 GB of memory**: inky is tuned and measured on it. The next target is an M5 Ultra Mac Studio. inky targets the M5 family specifically: its fast paths use the M5 GPU's neural accelerators (Metal 4), and the published performance numbers are measured on an M5 Max unless a table names another machine. Other Apple silicon Macs run inky on fallback kernels (CI and development use an M3 Ultra), but they are not tuned, benchmarked or supported targets.
 
-**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. **inky has two modes:** `--exact`: lossless and fully deterministic. Default: fast and lossy, with no determinism guarantee (the same request can give a different answer). By default `serve`, `chat` and `run` compress keys and values to 4 bits, retrieve the most relevant full-attention blocks past 64K tokens of context, reuse shifted K/V spans on `serve`, and run prefill attention on the M5 tensor cores; passing `--exact` keeps a 16-bit K/V cache over every token and runs the lossless deterministic prefill path. The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
+**The weights are used as the GGUF ships them.** No quantization beyond the GGUF's own (for example, the published `Q4_K_M` weights) and no int8 activations. **inky has two modes:** `--exact`: lossless and fully deterministic. Default: fast and lossy, with no determinism guarantee (the same request can give a different answer). Without a Sprint preset, `serve`, `chat` and `run` compress keys and values to 4 bits, retrieve the most relevant full-attention blocks past 64K tokens of context, reuse shifted K/V spans on `serve`, and run prefill attention on the M5 tensor cores; passing `--exact` keeps a 16-bit K/V cache over every token and runs the lossless deterministic prefill path. The speed comes from many lanes in one step, which turns many small operations into a few wide ones, from using everything the hardware offers, and from a cache small enough to hold many long contexts at once.
 
 **Give the GPU the memory.** macOS lets the GPU wire about 107.5 GiB of a 128 GB Mac by default. More memory is more lanes at long context, so raise the limit:
 
@@ -25,7 +31,7 @@ sudo inky tune-memory --undo    # remove it
 
 The value comes from this machine's tuning (`tunings/`; `m5-max-128gb` sets 118000).
 
-**Memory per lane.** With the default 4-bit cache, a lane's K/V is about 41 MiB for the sliding-window layers plus about 8.5 KiB per token of context for the full-attention layers (8.25 KiB of keys and values and 0.27 KiB of retrieval sketch). With `--exact` it is 160 MiB plus 32 KiB per token. After the 17.5 GB of weights and a few GB of scratch, about 90 GiB is left for lanes:
+**Memory per lane.** With the 4-bit cache, a lane's K/V is about 41 MiB for the sliding-window layers plus about 8.5 KiB per token of context for the full-attention layers (8.25 KiB of keys and values and 0.27 KiB of retrieval sketch). With `--exact` it is 160 MiB plus 32 KiB per token. After the 17.5 GB of weights and a few GB of scratch, about 90 GiB is left for lanes:
 
 | context | cache per lane (default) | cache per lane (`--exact`) | lanes in about 90 GiB (default) |
 |---:|---:|---:|---:|
