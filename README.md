@@ -22,6 +22,17 @@ A card counts as solved when the agent finishes within the time limit and its co
 
 Both token rates use the same one-second intervals with all 24 engine lanes occupied. Measurement starts 30 seconds after the first 24 cards reach the model at full width and ends before the last card is dispatched. New prompt tokens count only tokens the engine computes. Full run time includes warm-up and the final cards. Both rates rose across these runs. Full width lasted at most nine seconds at a stretch on v3.0.1 and six seconds on v3.0.2, which limits the speed comparison.
 
+#### Fixed-request replay
+
+We replayed the same 150 recorded model requests from the 100 cards on both releases, keeping requests queued for all 24 lanes. Both releases finished all 150. The elapsed time includes startup and drain. The token rates use only full-width intervals after warm-up while requests were still queued.
+
+| Inky | Elapsed | Output tok/s | New prompt tok/s | Full-width time | Longest stretch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v3.0.2 | 8m 51s | 36.2 | 1,351.8 | 232.0 s | 9.0 s |
+| v3.0.3 | 6m 43s | 32.8 | 1,883.9 | 122.0 s | 25.0 s |
+
+v3.0.3 finished this workload 24% sooner. During the full-width intervals it computed 39% more new prompt tokens per second and emitted 9% fewer output tokens per second.
+
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude and [Eris](https://github.com/Eriskii/erisinky).
 
 For more information, please ask your AI to [read the docs](docs/README.md).
