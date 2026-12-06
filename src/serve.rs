@@ -139,8 +139,6 @@ pub struct ServeOpts {
     pub pl_row_cost: f64,
     /// opt-in far-key pruning budget on full-attention passes (`--full-attn-budget`; None = exact unpruned)
     pub full_attn_budget: Option<usize>,
-    /// Tokens visible per query on sliding-window layers.
-    pub swa_window: usize,
     /// opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`--sparse-topk`; None = disabled)
     pub sparse_topk: Option<usize>,
     /// Records an explicit `--no-sparse-topk` for the fast-path report.
@@ -7594,7 +7592,6 @@ struct Ctx {
     request_fairness: bool,
     /// the startup fast-path report (`engine::fast_paths`), `/health` `fast_paths`; `Null` in fixtures
     fast_paths: serde_json::Value,
-    swa_window: usize,
     /// Queued and in-flight generation turns awaiting a terminal card record.
     inflight_turns: InflightTurns,
 }
@@ -7834,7 +7831,6 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("kv_row_bytes".into(), json!(kv_row_bytes)),
         ("kv_bytes_per_elem".into(), json!(kv_bytes_per_elem)),
     ]);
-    obj.insert("swa_window".into(), json!(cx.swa_window));
     if !cx.fast_paths.is_null() {
         obj.insert("fast_paths".into(), cx.fast_paths.clone());
     }
@@ -8126,7 +8122,6 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     live.insert_reuse(&mut obj);
     // exposure of the on-by-default fast paths (`engine::fast_paths::EXPOSURE`): each counts only once it ran
     let exposure = &crate::engine::fast_paths::EXPOSURE;
-    put(&mut obj, "swa_window_shortened_query_rows_total", crate::engine::SHORT_SWA_ROWS.load(Ordering::Relaxed));
     put(&mut obj, "q8_four_output_dispatches_total", exposure.q8_four_outputs.load(Ordering::Relaxed));
     put(&mut obj, "fast_path_tc_decode_attn_dispatches_total", exposure.tc_decode_attn.load(Ordering::Relaxed));
     put(&mut obj, "fast_path_tc_prefill_attn_dispatches_total", exposure.tc_prefill_attn.load(Ordering::Relaxed));
@@ -11072,15 +11067,9 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             std::process::exit(1);
         }
     };
-    eng.swa_window = o.swa_window;
     eng.kv_window_pct = effective_kv_window_pct(o.kv_window_pct, eng.kv_window_pct);
     let prefill_arith = eng.prefill_arith_mode();
     let mut model_fingerprint = eng.persisted_model_fingerprint();
-    if o.swa_window != crate::engine::EXT {
-        eprintln!("[serve] --swa-window {}: shortened sliding-layer attention history", o.swa_window);
-        // Hidden states, including subsequent full-layer K/V, depend on this horizon.
-        model_fingerprint ^= (o.swa_window as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    }
     if o.sparse_topk.is_some() && o.sparse_min_ctx > 0 {
         model_fingerprint ^= (o.sparse_min_ctx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
@@ -11375,7 +11364,6 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         kv4: eng.kv4,
         kv_window_pct: eng.kv_window_pct,
         fast_paths,
-        swa_window: o.swa_window,
         kv_pool_window_slots: pool_win_slots,
         kv_pool_full_slots: pool_full_slots,
         seq: Default::default(),
@@ -11947,7 +11935,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13591,7 +13578,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13664,7 +13650,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -13770,7 +13755,6 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
-                swa_window: crate::engine::EXT,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -13891,7 +13875,6 @@ mod tests {
                 kv4: false,
                 kv_window_pct: 15,
                 fast_paths: serde_json::Value::Null,
-                swa_window: crate::engine::EXT,
                 kv_pool_window_slots: 0,
                 kv_pool_full_slots: 0,
                 seq: Default::default(),
@@ -14014,7 +13997,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -14089,7 +14071,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -14356,7 +14337,6 @@ mod tests {
                     kv4: false,
                     kv_window_pct: 15,
                     fast_paths: serde_json::Value::Null,
-                    swa_window: crate::engine::EXT,
                     kv_pool_window_slots: 0,
                     kv_pool_full_slots: 0,
                     seq: Default::default(),
@@ -15743,7 +15723,6 @@ mod tests {
                 "active_lanes": 0,
                 "inflight": 0,
                 "output_tokens": 0,
-                "swa_window": crate::engine::EXT,
                 "mixed_loopcd_prefill_steps_total": 0,
                 "mixed_short_prefill_changed_steps_total": 0,
                 "loopcd_default_omega": 0.0,
@@ -16260,7 +16239,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -16598,7 +16576,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -16709,7 +16686,6 @@ mod tests {
             kv4: false,
             kv_window_pct: 15,
             fast_paths: serde_json::Value::Null,
-            swa_window: crate::engine::EXT,
             kv_pool_window_slots: 0,
             kv_pool_full_slots: 0,
             seq: Default::default(),
@@ -20883,7 +20859,6 @@ mod tests {
             packed_verify_head: false,
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
             full_attn_budget: None,
-            swa_window: crate::engine::EXT,
             sparse_topk: None,
             no_sparse_topk: false,
             sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,

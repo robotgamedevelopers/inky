@@ -18,7 +18,6 @@ def flags(drafter):
         'top2': ['--loopcd-raw-top2'],
         'hidden': ['--loopcd-hidden', '0.3'],
         'q8': ['--q8-four-outputs'],
-        'window': ['--swa-window', '65'],
         'lookup': ['--prompt-lookup', '--lookup-min3'],
         'packed': ['--prompt-lookup', '--packed-verify-head'],
         'neural': ['--dspark', str(drafter), '--dspark-markov-shortlist', '32'],

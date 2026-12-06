@@ -145,12 +145,6 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/kv8_tc_tests.rs",
-            "shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows",
-            "tests/nightly.sh",
-            "engine::kv8_tc_tests::shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows",
-        ),
-        (
-            "src/engine/kv8_tc_tests.rs",
             "kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",
             "tests/nightly.sh",
             "engine::kv8_tc_tests::kv8_tc_prefill_attention_is_bit_identical_to_the_split_major_grid_and_separate_score_tile",

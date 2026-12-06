@@ -295,7 +295,6 @@ impl PreparedModel {
             no_grp_moe: Cell::new(super::switches::env("INK_NO_GRP_MOE")),
             no_gemm_dec: Cell::new(super::switches::env("INK_NO_GEMM_DEC")),
             q8_four_outputs: Cell::new(super::switches::env("INK_Q8_FOUR_OUTPUTS")),
-            swa_window: EXT,
             full_attn_budget: Cell::new(match FULL_ATTN_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 b => Some(b),

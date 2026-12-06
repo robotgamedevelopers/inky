@@ -23,12 +23,6 @@ pub const NKV: usize = 8;
 pub const HD: usize = 128;
 pub const NREL: usize = 16;
 pub const EXT: usize = 1024;
-/// Query rows actually dispatched on SWA layer passes with a shorter-than-native visible history.
-pub(crate) static SHORT_SWA_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn short_swa_rows(window: usize, pos0: usize, rows: usize) -> usize {
-    if window == EXT { 0 } else { rows.saturating_sub(window.saturating_sub(pos0)) }
-}
 pub const NEXP: usize = 128;
 pub const TOPK: usize = 8;
 pub const FF: usize = 1152;
@@ -2499,8 +2493,6 @@ pub struct Engine {
     pub(crate) q8_four_outputs: Cell<bool>,
     /// Opt-in far-key pruning budget on full-attention passes (`None` = exact unpruned default).
     full_attn_budget: Cell<Option<usize>>,
-    /// Effective attention read horizon on SWA layers. Physical rings and relative-bias tables keep their native shape.
-    pub(crate) swa_window: usize,
     /// Opt-in dynamic `WHT-2bit-sketch` Top-K `Full` block count (`None` = disabled).
     sparse_topk: Cell<Option<usize>>,
     /// Pinned prefix `Full` block count when `sparse_topk` is active (default `4` = `256` tokens).
@@ -6439,14 +6431,6 @@ impl Engine {
         e.dispatch(grid, tg);
         fast_paths::count_dispatch(pso);
     }
-    fn count_short_swa_rows(&self, swa: bool, pos0: usize, rows: usize) {
-        if swa && self.swa_window < EXT && self.skip.get() & (1 << C_ATTN) == 0 {
-            let count = short_swa_rows(self.swa_window, pos0, rows);
-            if count > 0 {
-                SHORT_SWA_ROWS.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
     fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
         if self.skip.get() & (1 << cls) != 0 {
             return;
@@ -7218,7 +7202,7 @@ impl Engine {
                     nsplit
                 }
             } else {
-                let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid_with_window(true, pos, self.max_ctx, self.swa_window);
+                let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid(true, pos, self.max_ctx);
                 let nkeys = pos + 1 - first_pos;
                 let aa = AttnArgs {
                     nkeys: nkeys as u32,
@@ -7230,7 +7214,6 @@ impl Engine {
                     ..base
                 };
                 self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
-                self.count_short_swa_rows(true, pos, 1);
                 nsplit
             };
             if self.sep_comb || (!l.swa && self.full_attn_budget().is_some_and(|b| pos + 1 > b)) {
@@ -7725,7 +7708,6 @@ impl Engine {
             no_gemm_dec: Cell::new(false),
             q8_four_outputs: Cell::new(switches::env("INK_Q8_FOUR_OUTPUTS")),
             full_attn_budget: Cell::new(None),
-            swa_window: EXT,
             sparse_topk: Cell::new(None),
             sparse_anchors: Cell::new(4),
             sparse_min_ctx: Cell::new(0),
@@ -9009,7 +8991,7 @@ impl Engine {
                     let pos = sp.p0;
                     assert!(pos * 4 < sp.lane.toks.length(), "decode pos {pos} out of bounds for lane.toks");
                     let tok_id = unsafe { *(sp.lane.toks.contents().as_ptr() as *const i32).add(pos) };
-                    let (swa_first_pos, _sk, _swa_sp_lo, swa_nsplit) = decode_split_grid_with_window(true, pos, self.max_ctx, self.swa_window);
+                    let (swa_first_pos, _sk, _swa_sp_lo, swa_nsplit) = decode_split_grid(true, pos, self.max_ctx);
                     let swa_nkeys = pos + 1 - swa_first_pos;
                     let sp_plan = self.sparse_plan_at(pos);
                     let fp = full_attn_decode_plan(pos, self.max_ctx, full_budget);
@@ -10208,11 +10190,6 @@ impl Engine {
                     self.go_nb(e, C_ATTN, "k_attn_grp_dec", &ga_shared, (n_shared, NKV, 1), 512);
                 }
             }
-            if l.swa && self.swa_window < EXT && (n_solo > 0 || n_shared > 0) {
-                for sp in &spans[..n_dec] {
-                    self.count_short_swa_rows(true, sp.p0, 1);
-                }
-            }
             if !l.swa && dm.n_sparse_tasks > 0 {
                 let aa_sp = AttnSparseDecArgs {
                     pass_idx,
@@ -10435,7 +10412,7 @@ impl Engine {
                     }
                 } else {
                     let dec_k = if tc_dec { "k_attn_tc_dec" } else { "k_attn" };
-                    let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid_with_window(true, pos, self.max_ctx, self.swa_window);
+                    let (first_pos, kps, _sp_lo, nsplit) = decode_split_grid(true, pos, self.max_ctx);
                     let nkeys = pos + 1 - first_pos;
                     let aa = AttnArgs {
                         nkeys: nkeys as u32,
@@ -10447,7 +10424,6 @@ impl Engine {
                         ..base
                     };
                     self.go_nb(e, C_ATTN, dec_k, &aa, (nsplit, NKV, 1), 128);
-                    self.count_short_swa_rows(true, pos, 1);
                     nsplit
                 };
                 assert!(self.sep_comb, "a decode step combines the splits in a separate pass");
@@ -10500,11 +10476,10 @@ impl Engine {
             let (qd, gd) = (if hatt && qgh { NH * HD / 2 } else { NH * HD }, if qgh { NH * HD / 2 } else { NH * HD });
             let qpd = if hatt { NH * HD / 2 } else { NH * HD };
             let kps = decode_split_kps(l.swa, self.max_ctx);
-            let nsplit = fixed_nsplit_with_window(l.swa, p0 + t, self.swa_window);
-            let batch_rows = b.part_slots as usize / nsplit;
+            let (nsplit, batch_rows) = fixed_attn_batch(l.swa, p0 + t, b.part_slots as usize);
             let attn_out = if hatt { b.agh } else { b.attn_g };
             let full_budget_arg = if l.swa { 0u32 } else { self.full_attn_budget().unwrap_or(0) as u32 };
-            let (tg_rows, nsplit_grid) = prefill_grid_with_window(tc_attn, l.swa, p0 + t, full_budget_arg, nsplit, self.swa_window);
+            let (tg_rows, nsplit_grid) = prefill_attn_grid(tc_attn, l.swa, p0 + t, full_budget_arg, nsplit);
             if blocked {
                 Self::bind_lane_bt(e, sp.lane, l.swa);
                 let ka = KvPrepArgs {
@@ -10633,7 +10608,7 @@ impl Engine {
                     let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                     let args = PreparedAttnArgs {
                         pos0: (p0 + start) as u32,
-                        window: if l.swa { self.swa_window as u32 } else { 0 },
+                        window: if l.swa { EXT as u32 } else { 0 },
                         cap: 0,
                         idx0: 0,
                         k_base: pass_idx,
@@ -10661,7 +10636,6 @@ impl Engine {
                     } else {
                         self.go(e, C_ATTN, "k_attn_fixed_b_blk", &args, (nsplit, NKV, bn.div_ceil(tg_rows)), 128);
                     }
-                    self.count_short_swa_rows(l.swa, p0 + start, bn);
                     self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
                 }
                 if dense_end < t {
@@ -10822,7 +10796,7 @@ impl Engine {
                 let off = |base: u32, stride: usize| base + ((r0 + start) * stride) as u32;
                 let args = PreparedAttnArgs {
                     pos0: (p0 + start) as u32,
-                    window: if l.swa { self.swa_window as u32 } else { 0 },
+                    window: if l.swa { EXT as u32 } else { 0 },
                     cap,
                     idx0: kpos0,
                     k_base: pk,
@@ -10849,7 +10823,6 @@ impl Engine {
                 } else {
                     self.go(e, C_ATTN, "k_attn_fixed_b", &args, (nsplit, NKV, bn), 128);
                 }
-                self.count_short_swa_rows(l.swa, p0 + start, bn);
                 self.go(e, C_COMB, "k_attn_fixed_combine", &args, (NH, bn, 1), 128);
             }
             if dense_end < t {
@@ -11988,7 +11961,7 @@ impl<'a> Run<'a> {
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
             let kind = if swa { 0 } else { 1 };
-            let (w0, kps, sp_lo, nsplit) = decode_split_grid_with_window(swa, pos, self.max_ctx, self.swa_window);
+            let (w0, kps, sp_lo, nsplit) = decode_split_grid(swa, pos, self.max_ctx);
             let lo = t.lo[kind].get().max(w0);
             let b = if lo <= w0 { w0 } else { lo.div_ceil(kps) * kps };
             if b <= pos && b <= t.cold[kind].get().max(w0) && kps <= half_recs {
@@ -13126,7 +13099,7 @@ impl<'a> Run<'a> {
         } else {
             // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
             self.bind_kv(e, l.swa);
-            let (first_pos, kps, _sp_lo, nsplit_val) = decode_split_grid_with_window(l.swa, pos, self.max_ctx, self.swa_window);
+            let (first_pos, kps, _sp_lo, nsplit_val) = decode_split_grid(l.swa, pos, self.max_ctx);
             let nkeys = pos + 1 - first_pos;
             nsplit = nsplit_val;
             let aa = AttnArgs {
@@ -13139,7 +13112,6 @@ impl<'a> Run<'a> {
                 ..base
             };
             self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
-            self.count_short_swa_rows(l.swa, pos, 1);
         }
         let e = &cx.e;
         if self.sep_comb
@@ -13583,12 +13555,8 @@ pub const fn decode_split_kps(swa: bool, _max_ctx: usize) -> usize {
 /// `[abs_sp * kps, (abs_sp + 1) * kps)` clipped to `[first_pos, pos + 1)`.
 #[inline]
 pub fn decode_split_grid(swa: bool, pos: usize, max_ctx: usize) -> (usize, usize, usize, usize) {
-    decode_split_grid_with_window(swa, pos, max_ctx, EXT)
-}
-
-fn decode_split_grid_with_window(swa: bool, pos: usize, max_ctx: usize, window: usize) -> (usize, usize, usize, usize) {
     let kps = decode_split_kps(swa, max_ctx);
-    let first_pos = if swa { (pos + 1).saturating_sub(window) } else { 0 };
+    let first_pos = if swa { (pos + 1).saturating_sub(EXT) } else { 0 };
     let sp_lo = first_pos / kps;
     let sp_hi = pos / kps;
     let nsplit = sp_hi - sp_lo + 1;
@@ -13665,12 +13633,7 @@ pub const fn prefill_tc_attn(hgemm: bool, exact: bool, no_tc_attn: bool) -> bool
 
 /// Prefill attention grid `(tg_rows, nsplit_grid)` for a span ending at `span_end`.
 #[inline]
-#[cfg(test)]
 pub const fn prefill_attn_grid(tc_attn: bool, swa: bool, span_end: usize, full_budget: u32, nsplit: usize) -> (usize, usize) {
-    prefill_grid_with_window(tc_attn, swa, span_end, full_budget, nsplit, EXT)
-}
-
-const fn prefill_grid_with_window(tc_attn: bool, swa: bool, span_end: usize, full_budget: u32, nsplit: usize, window: usize) -> (usize, usize) {
     let tg_rows = if tc_attn {
         if fast_paths::tc_attn_row_blocks_gate(full_budget != 0).is_on() {
             TC_ATT_TG_ROWS
@@ -13682,7 +13645,7 @@ const fn prefill_grid_with_window(tc_attn: bool, swa: bool, span_end: usize, ful
     } else {
         1
     };
-    let nsplit_grid = if tc_attn && swa && span_end > window { nsplit + 1 } else { nsplit };
+    let nsplit_grid = if tc_attn && swa && span_end > EXT { nsplit + 1 } else { nsplit };
     (tg_rows, nsplit_grid)
 }
 
@@ -13703,12 +13666,8 @@ pub const fn tc_attn_dispatch_grid(kv4: bool, nsplit_grid: usize, nrows: usize, 
 /// Reserved split stride of a span ending at `span_end` (`specs/SplitArena.tla` `NSplitOf`), with the extra
 /// sliding-window edge split whenever `swa && span_end > EXT`.
 pub const fn fixed_attn_nsplit(swa: bool, span_end: usize) -> usize {
-    fixed_nsplit_with_window(swa, span_end, EXT)
-}
-
-const fn fixed_nsplit_with_window(swa: bool, span_end: usize, window: usize) -> usize {
-    if swa && span_end > window {
-        (window - 1).div_ceil(decode_split_kps(true, 0)) + 1
+    if swa && span_end > EXT {
+        (EXT - 1).div_ceil(decode_split_kps(true, 0)) + 1
     } else if span_end == 0 {
         1
     } else {
@@ -13734,7 +13693,6 @@ pub const fn prefill_split_slots(max_ctx: usize, t: usize) -> usize {
 
 /// `(nsplit_stride, max_rows_per_batch)` for a span ending at `span_end = p0 + t` in an arena of `slots` split
 /// partials per head (`specs/SplitArena.tla` `NSplit` & `Rows`).
-#[cfg(test)]
 pub const fn fixed_attn_batch(swa: bool, span_end: usize, slots: usize) -> (usize, usize) {
     let nsplit = fixed_attn_nsplit(swa, span_end);
     (nsplit, slots / nsplit)

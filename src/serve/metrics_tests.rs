@@ -132,7 +132,6 @@ const SNAPSHOT_FIELDS: &[&str] = &[
     "spill_restores_failed_total",
     "spill_restore_wall_us_total",
     "spill_starts_spilled_total",
-    "swa_window_shortened_query_rows_total",
     "q8_four_output_dispatches_total",
     "fast_path_tc_decode_attn_dispatches_total",
     "fast_path_tc_prefill_attn_dispatches_total",

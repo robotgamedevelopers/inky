@@ -600,7 +600,6 @@ impl Rng {
 struct Case {
     name: &'static str,
     swa: bool,
-    window_tokens: usize,
     pos0: usize,
     nrows: usize,
     /// `--full-attn-budget` (0: every key)
@@ -609,10 +608,10 @@ struct Case {
 
 impl Case {
     const fn window(name: &'static str, pos0: usize, nrows: usize) -> Case {
-        Case { name, swa: true, window_tokens: EXT, pos0, nrows, budget: 0 }
+        Case { name, swa: true, pos0, nrows, budget: 0 }
     }
     const fn full(name: &'static str, pos0: usize, nrows: usize) -> Case {
-        Case { name, swa: false, window_tokens: EXT, pos0, nrows, budget: 0 }
+        Case { name, swa: false, pos0, nrows, budget: 0 }
     }
     fn end(&self) -> usize {
         self.pos0 + self.nrows
@@ -621,7 +620,7 @@ impl Case {
         decode_split_kps(self.swa, 0)
     }
     fn nsplit(&self) -> usize {
-        fixed_nsplit_with_window(self.swa, self.end(), self.window_tokens)
+        fixed_attn_nsplit(self.swa, self.end())
     }
     /// The specification the kernels implement, with no tiles in it: the splits of the row at `pos`, in the
     /// order of their partial slots, each with the keys the row sees in it (`k_attn_fixed_b`'s definition).
@@ -643,13 +642,13 @@ impl Case {
                 })
                 .collect();
         }
-        let p_lo = if self.swa { p_hi.saturating_sub(self.window_tokens) } else { 0 };
+        let p_lo = if self.swa && p_hi > EXT { p_hi - EXT } else { 0 };
         (p_lo / kps..=pos / kps).map(|abs_sp| ((abs_sp * kps).max(p_lo)..p_hi.min((abs_sp + 1) * kps)).collect()).collect()
     }
     /// The oldest key any row of the batch sees after position 64 (window lanes release the blocks before it).
     fn first_live_key(&self) -> usize {
         if self.swa {
-            (self.pos0 + 1).saturating_sub(self.window_tokens)
+            (self.pos0 + 1).saturating_sub(EXT)
         } else {
             0
         }
@@ -665,8 +664,8 @@ const CASES: [Case; 15] = [
     Case::full("full: one row at the start of a block", 1024, 1),
     Case::full("full: a tile ending on the last key the relative bias reaches", 3006, 70),
     Case::full("full: a tile starting on the first key past the relative bias", 3007, 33),
-    Case { name: "full, far keys pruned to 2048", swa: false, window_tokens: EXT, pos0: 3000, nrows: 5, budget: 2048 },
-    Case { name: "full, far keys pruned to 2048, the gap inside split 0", swa: false, window_tokens: EXT, pos0: 2100, nrows: 3, budget: 2048 },
+    Case { name: "full, far keys pruned to 2048", swa: false, pos0: 3000, nrows: 5, budget: 2048 },
+    Case { name: "full, far keys pruned to 2048, the gap inside split 0", swa: false, pos0: 2100, nrows: 3, budget: 2048 },
     Case::window("window: the first rows", 0, 33),
     Case::window("window: the window starts to slide", 1000, 48),
     Case::window("window: 18 live blocks, rows on both sides of a block boundary", 2040, 17),
@@ -888,7 +887,7 @@ impl Arena {
     fn args(&self, case: &Case, part: usize) -> PreparedAttnArgs {
         PreparedAttnArgs {
             pos0: case.pos0 as u32,
-            window: if case.swa { case.window_tokens as u32 } else { 0 },
+            window: if case.swa { EXT as u32 } else { 0 },
             cap: 0,
             idx0: 0,
             k_base: TEST_PASS,
@@ -928,7 +927,7 @@ fn attend(gpu: &Gpu, pb: &Buf, arena: &Arena, part: usize, case: &Case, store: &
 /// for kernels built with `TC_ATT_GRID_SPLIT_X`.
 #[allow(clippy::too_many_arguments)]
 fn attend_on_grid(gpu: &Gpu, pb: &Buf, arena: &Arena, part: usize, case: &Case, store: &Store, tc: bool, split_major: bool) -> f64 {
-    let (tg_rows, grid_x) = prefill_grid_with_window(tc, case.swa, case.end(), case.budget as u32, arena.nsplit, case.window_tokens);
+    let (tg_rows, grid_x) = prefill_attn_grid(tc, case.swa, case.end(), case.budget as u32, arena.nsplit);
     let tc_grid = |nrows: usize| {
         if split_major {
             (grid_x, NKV, nrows.div_ceil(tg_rows))
@@ -1357,19 +1356,6 @@ fn random_agreement(k: &Kernels, pb: &Buf, relb: &[f32], case: &Case, rng: &mut 
 /// The relative-bias table of the random-data checks: random, and NaN in the row past the table.
 fn random_relbias(rng: &mut Rng) -> Vec<f32> {
     (0..(EXT + 1) * NREL).map(|i| if i < EXT * NREL { rng.unit() * 0.25 } else { f32::NAN }).collect()
-}
-
-#[test]
-#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
-fn shortened_swa_prefill_matches_cpu_on_misaligned_and_minimal_windows() {
-    let k = Kernels::new(&str::to_string);
-    let mut rng = Rng::new(0x5a17);
-    let relb = random_relbias(&mut rng);
-    let pb = relbias_buffer(&k.gpu, &relb);
-    for window_tokens in [1, 65, 512] {
-        let case = Case { window_tokens, ..Case::window("shortened SWA", 1085, 9) };
-        random_agreement(&k, &pb, &relb, &case, &mut rng).unwrap();
-    }
 }
 
 #[test]
@@ -1914,7 +1900,7 @@ fn kv8_tc_prefill_attention_microbench() {
     eprintln!("[kv8-tc bench] 64 query rows x 24 heads, GPU ms per batch (rows/s of one attention pass)");
     eprintln!("[kv8-tc bench] {:<22} {:>18} {:>18} {:>18} {:>18} {:>18}", "pass at depth", "kv8 simdgroup", "kv8 tensor", "kv8 tensor plain", "kv4 tensor", "fp16 tensor");
     for (swa, depth) in [(false, 4096usize), (false, 20480), (false, 61440), (true, 20480)] {
-        let case = Case { name: "bench", swa, window_tokens: EXT, pos0: depth - nrows, nrows, budget: 0 };
+        let case = Case { name: "bench", swa, pos0: depth - nrows, nrows, budget: 0 };
         // Only the keys the rows see cost time: a window pass gets 18 blocks, a full pass all of them. The bytes
         // are random; every row carries one of 24 realistic scale codes.
         let n = case.end();
@@ -2236,7 +2222,7 @@ fn tc_prefill_softmax_microbench() {
         t.into_iter().map(median).zip(speedups).collect()
     };
     for (swa, depth) in [(false, 4096usize), (false, 20480), (false, 32768), (false, 61440), (false, 102400), (true, 20480)] {
-        let case = Case { name: "bench", swa, window_tokens: EXT, pos0: depth - nrows, nrows, budget: 0 };
+        let case = Case { name: "bench", swa, pos0: depth - nrows, nrows, budget: 0 };
         let n = case.end();
         let mut cache = Cache::new(n);
         let lo = case.first_live_key() / BLOCK * BLOCK;

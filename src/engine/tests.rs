@@ -34,30 +34,6 @@ fn disk_staging_holds_each_fixed_split_through_a_resize_interval() {
 }
 
 #[test]
-fn shortened_swa_preserves_absolute_splits_and_covers_each_prefill_row() {
-    assert_eq!(short_swa_rows(EXT, 4096, 5), 0);
-    assert_eq!(short_swa_rows(65, 61, 4), 0);
-    assert_eq!(short_swa_rows(65, 61, 9), 5);
-    assert_eq!(short_swa_rows(65, 65, 1), 1);
-    for window in [1, 2, 63, 64, 65, 256, 513, EXT] {
-        for start in [0, 61, 127, 509, 1020, 4095] {
-            let end = start + TC_ATT_TG_ROWS;
-            let stride = fixed_nsplit_with_window(true, end, window);
-            let (_, grid) = prefill_grid_with_window(true, true, end, 0, stride, window);
-            let first_block = (start + 1).saturating_sub(window) / crate::blocks::BLOCK;
-            for pos in start..end {
-                let (first, width, block, splits) = decode_split_grid_with_window(true, pos, 8192, window);
-                assert_eq!(first, (pos + 1).saturating_sub(window));
-                assert_eq!(block, first / width);
-                assert_eq!(block + splits - 1, pos / width);
-                assert!(splits <= stride && block + splits <= first_block + grid);
-                assert_eq!(decode_split_grid_with_window(false, pos, 8192, window), decode_split_grid(false, pos, 8192));
-            }
-        }
-    }
-}
-
-#[test]
 fn fixed_attn_batch_fits_every_row_in_the_arena() {
     // Production constants check corresponding to `specs/SplitArena.tla` (`t-audit-pr53-port`): the prefill
     // partials live in the batch arena's own region (`PBase`), after the decode arena (`ar.part`, then `ar.logits`).

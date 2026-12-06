@@ -132,7 +132,6 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     call follows, and the cap is lowered to keep answer room in max_tokens
                     (default 0 = unlimited)
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
-  --swa-window N    lossy sliding attention horizon, including the current token (1..=1024, default 1024)
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
   --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
@@ -860,7 +859,7 @@ impl SprintTier {
                 &["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
                   "--loopcd", "0.5", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
                 &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
-                  "--swa-window", "1024", "--prompt-lookup", "--lookup-min3", "--packed-verify-head",
+                  "--prompt-lookup", "--lookup-min3", "--packed-verify-head",
                   "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"],
             ),
             Self::Pro => (
@@ -922,7 +921,6 @@ fn parse_serve(
         packed_verify_head: false,
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
         full_attn_budget: None,
-        swa_window: engine::EXT,
         sparse_topk: Some(USER_DEFAULT_SPARSE_TOPK),
         no_sparse_topk: false,
         sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
@@ -989,12 +987,6 @@ fn parse_serve(
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--q8-four-outputs" => o.q8_four_outputs = Some(true),
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
-            "--swa-window" => {
-                o.swa_window = parse_usize(flag, value()?)?;
-                if !(1..=engine::EXT).contains(&o.swa_window) {
-                    return Err(format!("--swa-window must be between 1 and {}", engine::EXT));
-                }
-            }
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(flag, value()?)?,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
@@ -1076,9 +1068,6 @@ fn parse_serve(
     }
     if explicit_exact && explicit_kv_stitch == Some(true) {
         return Err("--exact cannot be combined with --kv-stitch".into());
-    }
-    if o.swa_window < engine::EXT && (explicit_exact || o.ikv_dir.is_some()) {
-        return Err("a shortened --swa-window cannot be combined with --exact or --ikv-dir".into());
     }
     if explicit_exact && o.ikv_dir.is_some() {
         return Err("--exact cannot be combined with --ikv-dir: .ikv cartridges are stitched only in the default mode".into());
@@ -1543,8 +1532,8 @@ mod cli_tests {
 
     #[test]
     fn flash_matches_measured_flags_and_accepts_overrides() {
+        assert!(serve_args(&["--swa-window", "65"]).err().unwrap().contains("unknown"));
         let flash = serve_args(&["--flash"]).unwrap();
-        assert_eq!(flash.swa_window, 1024);
         assert_eq!((flash.loopcd_omega, flash.loopcd_experiment.hidden), (0.5, 0.3));
         assert!(flash.loopcd_experiment.raw_top2 && flash.q8_four_outputs == Some(true));
         assert!(flash.prompt_lookup && flash.lookup_min3 && flash.packed_verify_head);
@@ -2471,16 +2460,6 @@ mod cli_tests {
         assert!(cli(&["check", "--kv-disk", "--kv4"]).err().unwrap().contains("--kv-disk cannot be combined with --kv4"));
         assert!(serve_args(&["--kv4", "--kv8"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
         assert!(serve_args(&["--kv8", "--kv4"]).err().unwrap().contains("--kv4 cannot be combined with --kv8"));
-
-        assert_eq!(serve_args(&[]).unwrap().swa_window, engine::EXT);
-        for n in [1, 64, 513, engine::EXT] {
-            assert_eq!(serve_args(&["--swa-window", &n.to_string()]).unwrap().swa_window, n);
-        }
-        for invalid in ["0", "1025", "-1", "nan"] {
-            assert!(serve_args(&["--swa-window", invalid]).is_err());
-        }
-        assert!(serve_args(&["--exact", "--swa-window", "512"]).is_err());
-        assert!(serve_args(&["--swa-window", "128", "--ikv-dir", "test"]).is_err());
 
         // --full-attn-budget opt-in parsing, bounds, and --kv-disk mutual exclusion
         assert_eq!(cli(&["run"]).unwrap().1.full_attn_budget, None);

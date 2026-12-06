@@ -13,7 +13,6 @@ const FEATURES: &[Feature] = &[
     Feature { args: &["--loopcd-raw-top2"], active: |o| o.loopcd_experiment.raw_top2 },
     Feature { args: &["--loopcd-hidden", "0.3"], active: |o| o.loopcd_experiment.hidden == 0.3 },
     Feature { args: &["--q8-four-outputs"], active: |o| o.q8_four_outputs == Some(true) },
-    Feature { args: &["--swa-window", "65"], active: |o| o.swa_window == 65 },
     Feature { args: &["--prompt-lookup", "--lookup-min3"], active: |o| o.prompt_lookup && o.lookup_min3 },
     Feature { args: &["--prompt-lookup", "--packed-verify-head"], active: |o| o.prompt_lookup && o.packed_verify_head },
     Feature { args: &["--dspark", "fixture.gguf", "--dspark-markov-shortlist", "32"], active: |o| o.dspark.is_some() && o.dspark_markov_shortlist == Some(32) },
@@ -36,7 +35,8 @@ fn check(features: &[Feature], tier: &str, preset_first: bool) {
     let opts = result.unwrap_or_else(|e| panic!("{words:?}: {e}"));
     assert_eq!(serve::validate_effort(&opts.effort).unwrap(), if tier == "--flash" { "0" } else { "0.99" });
     for f in FEATURES {
-        let requested = features.iter().any(|s| s.args == f.args);
+        let preset_default = tier == "--flash" && !f.args.contains(&"--dspark");
+        let requested = preset_default || features.iter().any(|s| s.args == f.args);
         assert_eq!((f.active)(&opts), requested, "unexpected effective state for {:?} in {words:?}", f.args);
     }
 }
