@@ -205,8 +205,18 @@ impl Sampler {
         nonfinite: bool,
         ban: Option<u32>,
         softcap: f32,
-        mut allow: F,
+        allow: F,
     ) -> Result<Option<u32>, &'static str> {
+        self.sample_filtered_prefix(top, n_logits, nonfinite, ban, softcap, TOPK_CAND, allow)
+    }
+
+    pub(crate) fn sample_filtered_prefix<F: FnMut(u32) -> bool>(
+        &mut self, top: &[(f32, u32)], n_logits: usize, nonfinite: bool,
+        ban: Option<u32>, softcap: f32, limit: usize, mut allow: F,
+    ) -> Result<Option<u32>, &'static str> {
+        if limit != TOPK_CAND && !(limit == GREEDY_CAND && (0.0..1e-5).contains(&self.temp)) {
+            return Err("invalid GPU candidate limit for sampling mode");
+        }
         if n_logits == 0 { return Err("model returned no logits"); }
         if !self.temp.is_finite() { return Err("invalid sampling temperature"); }
         assert!(
@@ -214,7 +224,7 @@ impl Sampler {
             "top-k list needs greedy temp < 1e-5 or 0 < top_k < {TOPK_CAND}"
         );
         if nonfinite { return Err("model returned non-finite logits"); }
-        if top.len() != n_logits.min(TOPK_CAND) || !top.windows(2).all(|w| cmp_cand(&w[0], &w[1]).is_lt()) {
+        if top.len() != n_logits.min(limit) || !top.windows(2).all(|w| cmp_cand(&w[0], &w[1]).is_lt()) {
             return Err("GPU top-k candidate list is malformed");
         }
         let has_unseen = n_logits > top.len();
@@ -602,6 +612,7 @@ pub const DRAFT_SEED_MIX: u64 = 0x85ebca6b;
 /// Entries in a GPU top-k candidate row (`TK_C` in `k_topk_cand1`/`k_topk_cand2`): `top_k <= 64` plus one
 /// for a banned token (when both `ban` and `never` are in the list, the sampler falls back to the full row).
 pub const TOPK_CAND: usize = 65;
+pub const GREEDY_CAND: usize = 4;
 
 /// What `k_topk_cand2` must write for `row`: the finite logits in `cmp_cand` order, first `TOPK_CAND` of
 /// them, and whether any logit was non-finite (`metal_topk_candidates_match_cpu_reference` checks the GPU).
@@ -651,6 +662,55 @@ fn prob_of(masses: &[Mass], token: u32, target_side: bool) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greedy_shortlist_matches_full_sampler_and_mask_counters() {
+        let mut rows = vec![
+            vec![2.0, 6.0, 6.0, 1.0, 2.0],
+            vec![-0.0, 0.0, -0.0, 0.0, 0.0, -0.0],
+            vec![7.0],
+            (0..80).map(|i| ((13 * i) % 17) as f32).collect(),
+        ];
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut row = vec![0.0; 75];
+            row[74] = bad;
+            rows.push(row);
+        }
+        let mut resolved = 0;
+        let mut deferred = 0;
+        for row in &rows {
+            let (bad, mut top) = topk_reference(row);
+            top.truncate(GREEDY_CAND);
+            for mask in 0..16_u32 {
+                for banned in [None, Some(0), Some(2), Some(74)] {
+                    let allow = |id: u32| mask & (1 << (id % 4)) != 0;
+                    let mut direct = Sampler::new(0.0, 64, 0.95, 0.0, 305).with_never(Some(1));
+                    let mut short = Sampler::new(0.0, 64, 0.95, 0.0, 305).with_never(Some(1));
+                    let want = direct.sample_next_filtered(row, banned, 0.0, allow);
+                    let got = match short.sample_filtered_prefix(&top, row.len(), bad, banned, 0.0, GREEDY_CAND, allow) {
+                        Ok(Some(tok)) => { resolved += 1; Ok(tok) }
+                        Ok(None) => {
+                            deferred += 1;
+                            short.sample_next_filtered(row, banned, 0.0, allow)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    assert_eq!(got, want);
+                    assert_eq!((short.never_masked_greedy, short.state), (direct.never_masked_greedy, direct.state));
+                }
+            }
+        }
+        assert!(resolved != 0 && deferred != 0);
+    }
+
+    #[test]
+    fn greedy_shortlist_requires_valid_width_and_greedy_draw() {
+        let mut sampler = Sampler::new(0.0, 64, 0.95, 0.0, 305);
+        assert!(sampler.sample_filtered_prefix(&[], 128, false, None, 0.0, GREEDY_CAND, |_| true).is_err());
+        assert!(sampler.sample_filtered_prefix(&[], 128, false, None, 0.0, 3, |_| true).is_err());
+        sampler.temp = 1e-5;
+        assert!(sampler.sample_filtered_prefix(&[(0.0, 0)], 1, false, None, 0.0, GREEDY_CAND, |_| true).is_err());
+    }
 
     const SOFTCAP: f32 = 20.0;
     const TEMP: f32 = 1.0;

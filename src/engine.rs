@@ -1900,7 +1900,8 @@ struct TopkCandArgs {
     nchunks: u32,
     part_off: u32,
     out_off: u32,
-    pad: [u32; 3],
+    candidates: u32,
+    pad: [u32; 2],
 }
 /// A chunked decode step succeeds only if every chunk completed: a later chunk, and the caller's buffer, still run
 /// after an earlier one faults, so the last buffer's status alone would hide it (ChunkedCommit.tla, Bug = "lastonly").
@@ -2060,6 +2061,7 @@ const B_NVEC: usize = 10;
 pub struct LoopCdExperiment {
     pub hidden: f32,
     pub raw_top2: bool,
+    pub greedy_shortlist: bool,
 }
 
 static LOOPCD_EXPERIMENT: std::sync::OnceLock<LoopCdExperiment> = std::sync::OnceLock::new();
@@ -2067,6 +2069,9 @@ static LOOPCD_EXPERIMENT: std::sync::OnceLock<LoopCdExperiment> = std::sync::Onc
 // Count encoded GPU operations. Polling a configuration flag alone cannot distinguish
 // an active experiment from a workload that never used it.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+pub static LOOPCD_GREEDY_ELIGIBLE_ROWS: AtomicU64 = AtomicU64::new(0);
+pub static LOOPCD_GREEDY_SHORTLIST_ROWS: AtomicU64 = AtomicU64::new(0);
+pub static LOOPCD_GREEDY_SHORTLIST_FALLBACK_ROWS: AtomicU64 = AtomicU64::new(0);
 pub static LOOPCD_HIDDEN_BLENDS: AtomicU64 = AtomicU64::new(0);
 pub static LOOPCD_LOGITS_BLENDS: AtomicU64 = AtomicU64::new(0);
 pub static LOOPCD_RAW_TOP2_BLENDS: AtomicU64 = AtomicU64::new(0);
@@ -5260,6 +5265,10 @@ impl Engine {
     /// `cmp_cand` order) for [`crate::sampler::Sampler::sample_next_from_topk`], in one encoder: every
     /// row's chunk pass concurrently, one barrier, every row's merge. Read with [`Engine::span_topk`].
     pub fn encode_topk_spans(&self, cb: &CmdBuf, rows: &[usize]) {
+        self.encode_topk_spans_with_shortlist(cb, rows, 0);
+    }
+
+    pub fn encode_topk_spans_with_shortlist(&self, cb: &CmdBuf, rows: &[usize], shortlist: u128) {
         if rows.is_empty() {
             return;
         }
@@ -5276,7 +5285,12 @@ impl Engine {
                 nchunks: nchunks as u32,
                 part_off: base as u32,
                 out_off: (base + nchunks * TOPK_ROW) as u32,
-                pad: [0; 3],
+                candidates: if row < 128 && shortlist & (1u128 << row) != 0 {
+                    crate::sampler::GREEDY_CAND as u32
+                } else {
+                    crate::sampler::TOPK_CAND as u32
+                },
+                pad: [0; 2],
             }
         };
         let e = Enc::new(cb);
@@ -5292,10 +5306,15 @@ impl Engine {
     }
     /// The `(nonfinite, candidates)` [`Engine::encode_topk_spans`] wrote for logits row `row`.
     pub fn span_topk(&self, row: usize) -> (bool, Vec<(f32, u32)>) {
+        self.span_sampling_topk(row).1
+    }
+
+    pub fn span_sampling_topk(&self, row: usize) -> (usize, (bool, Vec<(f32, u32)>)) {
         let b = self.ba.get();
         assert!(row < b.lg_rows as usize, "span_topk: row {row} but b.lg has {} rows", b.lg_rows);
         let off = b.tk as usize + row * topk_row_words(self.vocab_pad()) + self.n_vocab.div_ceil(TOPK_CHUNK) * TOPK_ROW;
-        crate::sampler::decode_topk_row(&self.borrow_act_slice::<u32>(off, TOPK_ROW, "Engine::span_topk"))
+        let words = self.borrow_act_slice::<u32>(off, TOPK_ROW, "Engine::span_topk");
+        (words[TOPK_ROW - 1] as usize, crate::sampler::decode_topk_row(&words))
     }
 
     pub fn split_target(&self) -> usize {
@@ -7594,6 +7613,27 @@ impl Engine {
         }
         *self.verify_keep.borrow_mut() = Some(VerifyKeep { cs, stride, t, spans: kept });
         Ok(())
+    }
+
+    /// Preserve the completed canonical decode row for the single-lane guided lookup
+    /// transaction. Row 1 can then use row 0's strong recurrent state and KV history.
+    /// Call only after the command buffer for this row completed successfully.
+    pub(crate) fn keep_guided_lookup_row(&self, lane: &Lane, row: usize) {
+        let keep = self.verify_keep.borrow();
+        let g = keep.as_ref().expect("guided lookup requires a verify transaction");
+        assert!(g.spans.len() == 1 && g.t == 2 && row < g.t);
+        assert!(std::ptr::eq(g.spans[0].lane, lane));
+        assert!(self.span_loopcd(0), "guided lookup must use adaptive target logits");
+        lane.with_cs_buf(|buf, off, len| {
+            assert_eq!(len, g.stride * 4);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (buf.contents().as_ptr() as *const u8).add(off),
+                    (g.cs.contents().as_ptr() as *mut u8).add(row * len),
+                    len,
+                );
+            }
+        });
     }
 
     /// Fallible speculative verify step: checks arena row capacity (`spans.len() * (1 + k) <= lg_rows`),

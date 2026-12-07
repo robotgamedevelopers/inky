@@ -105,6 +105,11 @@ pub struct ResponseMetrics {
     pub thinking_tokens: Option<usize>,
     /// Answer/tool body tokens emitted during generation.
     pub answer_tokens: Option<usize>,
+    /// One-based output position and period of the first confirmed token repetition.
+    pub reasoning_loop_alarm_at: Option<usize>,
+    pub reasoning_loop_period: Option<usize>,
+    /// One-based output position at which that alarm inserted a close.
+    pub reasoning_loop_close_at: Option<usize>,
     /// Whether `ThinkBudget` capped thinking on this turn.
     pub think_budget_hit: Option<bool>,
     /// Thinking token count at which `ThinkBudget` fired, when `think_budget_hit == Some(true)`.
@@ -188,6 +193,13 @@ impl ResponseMetrics {
         }
         if let Some(answer_tokens) = self.answer_tokens {
             response["answer_tokens"] = json!(answer_tokens);
+        }
+        if let Some(at) = self.reasoning_loop_alarm_at {
+            response["reasoning_loop_alarm_at"] = json!(at);
+            response["reasoning_loop_period"] = json!(self.reasoning_loop_period);
+            if let Some(close_at) = self.reasoning_loop_close_at {
+                response["reasoning_loop_close_at"] = json!(close_at);
+            }
         }
         if let Some(think_budget_hit) = self.think_budget_hit {
             response["think_budget_hit"] = json!(think_budget_hit);
@@ -321,6 +333,9 @@ impl ResponseMetrics {
             error_reason,
             thinking_tokens,
             answer_tokens,
+            reasoning_loop_alarm_at: parse_opt_usize("reasoning_loop_alarm_at")?,
+            reasoning_loop_period: parse_opt_usize("reasoning_loop_period")?,
+            reasoning_loop_close_at: parse_opt_usize("reasoning_loop_close_at")?,
             think_budget_hit,
             think_budget_at,
             think_budget_effective,
@@ -585,6 +600,11 @@ impl RecordEntry {
         let closed = spans.iter().any(|r| r.cause == "think_budget_close");
         if self.response.think_budget_hit.unwrap_or(false) != closed {
             return Err("response.think_budget_hit disagrees with output.server_inserted".into());
+        }
+        let mut loop_spans = spans.iter().filter(|r| r.cause == "reasoning_loop_close");
+        let loop_at = loop_spans.next().map(|r| r.start.checked_add(1).ok_or("invalid loop close position")).transpose()?;
+        if self.response.reasoning_loop_close_at != loop_at || loop_spans.next().is_some() {
+            return Err("response.reasoning_loop_close_at disagrees with output.server_inserted".into());
         }
         let mut loss_mask = vec![true; out.token_ids.len()];
         for r in spans {
@@ -1690,6 +1710,24 @@ mod tests {
         let mut v = v2_entry().to_json();
         v["output"].as_object_mut().unwrap().remove("server_inserted");
         assert_eq!(RecordEntry::from_json(&v).unwrap().output.unwrap().server_inserted, None);
+    }
+
+    #[test]
+    fn reasoning_loop_training_masks_and_receipts_roundtrip() {
+        let mut entry = v2_entry();
+        entry.response.think_budget_hit = Some(false);
+        entry.response.reasoning_loop_alarm_at = Some(1);
+        entry.response.reasoning_loop_period = Some(1);
+        entry.response.reasoning_loop_close_at = Some(2);
+        let spans = entry.output.as_mut().unwrap().server_inserted.as_mut().unwrap();
+        spans[0].cause = "reasoning_loop_close".into();
+        let row = RecordEntry::from_json(&entry.to_json()).unwrap();
+        assert_eq!(row.response.reasoning_loop_period, Some(1));
+        assert_eq!(row.training_sample().unwrap().loss_mask, [true, false, false, true, true]);
+        entry.output.as_mut().unwrap().server_inserted.as_mut().unwrap().clear();
+        assert!(entry.training_sample().is_err(), "missing inserted span");
+        entry.response.reasoning_loop_close_at = None;
+        assert_eq!(entry.training_sample().unwrap().loss_mask, [true; 5], "observe does not replace a draw");
     }
 
     #[test]
