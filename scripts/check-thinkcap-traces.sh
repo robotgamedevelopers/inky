@@ -142,7 +142,7 @@ od_e = sv.index("\n    }\n", od_s) + len("\n    }\n")
 (dir_p / "verify_lane_extracted.rs").write_text("impl VerifyLaneStub {\n" + sv[nu_s:nu_e] + sv[od_s:od_e] + "}\n")
 
 dm_s = sv.index("// The scheduler\x27s counts are exact:")
-dm_e = sv.index("think_budget_hit = prog.think_budget_hit;", dm_s)
+dm_e = sv.index("\n        }\n", dm_s) + len("\n        }\n")
 (dir_p / "delivery_merge_extracted.rs").write_text("{\n" + sv[dm_s:dm_e] + "}\n")
 
 lv_s = lv.index("/// Calls and untruncated host wall time")
@@ -156,6 +156,7 @@ run_trace() {
     mkdir -p "$dir/javatmp"
     cp "$root"/specs/{ThinkCap.tla,ThinkCapTrace.tla,ThinkCapTrace.cfg} "$dir/"
     cp "$root/scripts/thinkcap-traces.rs" "$dir/main.rs"
+    cp "$root/src/serve/reasoning_loop.rs" "$dir/reasoning_loop.rs"
     extract_slices "$dir/serve.rs" "$orig_lv" "$dir"
     : > "$dir/tlc.log"
     : > "$dir/walk.log"
@@ -232,8 +233,8 @@ queue_job production check_production
 # 1. Firing forced close on natural closer at `over` (`src/serve.rs`)
 queue_job false-hit-at-boundary check_mutant false-hit-at-boundary serve.rs \
     'Invariant CapHitOnlyOnContinuedThinking is violated.' \
-    '&& continues_thinking {' \
-    '{ let _ = continues_thinking;'
+    'self.in_think && continues_thinking && (cap_close || loop_close)' \
+    'self.in_think && (cap_close || loop_close)'
 
 # 2. `.max(1)` without `Budget::NoThinking` when `limit == 0` (`src/serve/think_cap.rs`)
 queue_job tiny-max-gen-hole check_mutant tiny-max-gen-hole think_cap.rs \
@@ -377,7 +378,7 @@ queue_job verify-past-rewrite check_mutant verify-past-rewrite serve.rs \
 # 23. #224: a verify round runs on into a masked header or JSON body (`src/serve.rs`)
 queue_job verify-into-mask check_mutant verify-into-mask serve.rs \
     'ActionConforms' \
-    'let entered_mask = !json_lanes[si] && !a.next_token_unmasked();' \
+    'let entered_mask = !guided_pilot && !json_lanes[si] && !a.next_token_unmasked();' \
     'let entered_mask = false;'
 
 # 24. #224: a masked header counts as unmasked (only JSON is constrained) (`src/serve.rs`)
