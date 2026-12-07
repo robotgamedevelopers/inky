@@ -158,6 +158,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --lookup-min3 | --no-lookup-min3   require a suffix match of at least three tokens with --prompt-lookup
   --packed-verify-head | --no-packed-verify-head   batch speculative LM-head projections; requires a draft source and MPP
   --draft-k N       draft tokens per verify step (default 3; max 4 with DSpark, 8 with lookup alone)
+  --fixed-stitch-donor SHA256  use only the single signed .ikv file in --ikv-dir; pin its raw file digest
   --ikv-dir DIR     mount pre-compiled .ikv KV cartridges from DIR at startup (requires --ikv-key-env)
   --ikv-key-env NAME
                     use a >= 32-byte HMAC-SHA256 secret key from the named environment variable (required with --ikv-dir)
@@ -165,7 +166,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     16384 or less)";
 
 const IKV_USAGE: &str = "usage:
-  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--no-mpp]
+  inky ikv pack -i <file_or_dir> -o <file.ikv_or_dir> --ikv-key-env <NAME> [-m PATH] [-c N] [--no-mpp] [--loopcd-hidden STRENGTH]
   inky ikv inspect <file.ikv> [--ikv-key-env <NAME>]
 
 subcommands:
@@ -936,6 +937,7 @@ fn parse_serve(
         sparse_anchors: USER_DEFAULT_SPARSE_ANCHORS,
         sparse_min_ctx: engine::SPARSE_DEFAULT_MIN_CTX,
         kv_stitch: true,
+        fixed_stitch_donor: None,
         ikv_dir: None,
         ikv_hmac_key: None,
         prefill_share: serve::DEFAULT_PREFILL_SHARE,
@@ -1065,6 +1067,17 @@ fn parse_serve(
             }
             "--kv-stitch" => explicit_kv_stitch = Some(true),
             "--no-kv-stitch" => explicit_kv_stitch = Some(false),
+            "--fixed-stitch-donor" => {
+                let text = value()?;
+                if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("--fixed-stitch-donor requires 64 hexadecimal SHA-256 digits".into());
+                }
+                let mut digest = [0; 32];
+                for (i, byte) in digest.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+                }
+                o.fixed_stitch_donor = Some(digest);
+            }
             "--ikv-dir" => o.ikv_dir = Some(std::path::PathBuf::from(value()?)),
             "--ikv-key-env" => {
                 let name = value()?;
@@ -1149,6 +1162,9 @@ fn parse_serve(
         return Err("--sparse-topk cannot be combined with --full-attn-budget".into());
     }
     o.kv_stitch = explicit_kv_stitch.unwrap_or(!explicit_exact);
+    if o.fixed_stitch_donor.is_some() && (!o.kv_stitch || o.ikv_dir.is_none()) {
+        return Err("--fixed-stitch-donor requires --ikv-dir and enabled KV stitching".into());
+    }
     if o.ikv_dir.is_some() && o.ikv_hmac_key.is_none() {
         return Err("--ikv-dir requires --ikv-key-env <NAME>".into());
     }
@@ -1180,6 +1196,7 @@ enum IkvCliCmd {
         kv_mode: blocks::KvMode,
         exact: bool,
         no_mpp: bool,
+        loopcd_hidden: f32,
         hmac_key: ikv::IkvHmacKey,
     },
     Inspect {
@@ -1205,6 +1222,7 @@ fn parse_ikv_args(
             let mut output: Option<std::path::PathBuf> = None;
             let mut model = default_model();
             let mut ctx: Option<usize> = None;
+            let mut loopcd_hidden = 0.0;
             let mut explicit_kv4 = false;
             let mut explicit_kv8 = false;
             let mut no_mpp = false;
@@ -1230,6 +1248,7 @@ fn parse_ikv_args(
                     "--kv8" => explicit_kv8 = true,
                     "--fp16" => return Err(FP16_REMOVED.into()),
                     "--exact" => return Err(IKV_PACK_EXACT_REFUSED.into()),
+                    "--loopcd-hidden" => loopcd_hidden = parse_loopcd_hidden(flag, val()?)?,
                     "--no-mpp" => no_mpp = true,
                     "--ikv-key-env" => {
                         let name = val()?;
@@ -1256,7 +1275,7 @@ fn parse_ikv_args(
                 return Err(format!("inky ikv pack requires --ikv-key-env <NAME>\n\n{IKV_USAGE}"));
             };
             // Packing runs in the default mode only (`IKV_PACK_EXACT_REFUSED`).
-            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact: false, no_mpp, hmac_key })
+            Ok(IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact: false, no_mpp, loopcd_hidden, hmac_key })
         }
         "inspect" => {
             if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -2740,6 +2759,18 @@ mod cli_tests {
     }
 
     #[test]
+    fn fixed_stitch_donor_requires_mount_and_valid_hash() {
+        let sha = "7a".repeat(32);
+        let mount = ["--ikv-dir", "fixture", "--ikv-key-env", "IKV_PRESENT"];
+        assert_eq!(serve_args(&mount).unwrap().fixed_stitch_donor, None);
+        let args = [mount.as_slice(), &["--fixed-stitch-donor", &sha]].concat();
+        assert_eq!(serve_args(&args).unwrap().fixed_stitch_donor, Some([0x7a; 32]));
+        assert!(serve_args(&[args.as_slice(), &["--no-kv-stitch"]].concat()).is_err());
+        assert!(serve_args(&["--fixed-stitch-donor", &sha]).is_err());
+        assert!(serve_args(&[mount.as_slice(), &["--fixed-stitch-donor", "g"]].concat()).is_err());
+    }
+
+    #[test]
     fn kv_stitch_and_ikv_cli_parsing() {
         // Default serve enables Zero-RoPE shifted-span KV stitching (`kv_stitch == true`, `ikv_dir == None`),
         // while `--no-kv-stitch` and `--exact` disable it cleanly.
@@ -2841,11 +2872,14 @@ mod cli_tests {
             "8192",
             "--kv8",
             "--no-mpp",
+            "--loopcd-hidden",
+            "0.3",
         ])
         .unwrap();
         assert!(!format!("{packed_cmd:?}").contains("configured-ikv-hmac-secret"));
         match packed_cmd {
-            IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, .. } => {
+            IkvCliCmd::Pack { input, output, model, ctx, kv_mode, no_mpp, loopcd_hidden, .. } => {
+                assert_eq!(loopcd_hidden, 0.3);
                 assert_eq!(input, std::path::PathBuf::from("src/sampler.rs"));
                 assert_eq!(output, std::path::PathBuf::from("out/sampler.ikv"));
                 assert_eq!(model, "m.gguf");
@@ -9952,7 +9986,8 @@ fn main() {
                     Ok(rep) => ikv::print_inspect_report(&rep),
                     Err(err) => report_cli_result("ikv inspect", Err(err.to_string())),
                 },
-                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact, no_mpp, hmac_key } => {
+                IkvCliCmd::Pack { input, output, model, ctx, kv_mode, exact, no_mpp, loopcd_hidden, hmac_key } => {
+                    engine::configure_loopcd(engine::LoopCdExperiment { hidden: loopcd_hidden, ..Default::default() });
                     let _lease = enter_inky_mode();
                     engine::EXACT.store(exact && kv_mode == blocks::KvMode::Fp16, std::sync::atomic::Ordering::Relaxed);
                     match ikv::pack_path_with_mode(&input, &output, &model, ctx, kv_mode, no_mpp, MAX_CONTEXT, &hmac_key)

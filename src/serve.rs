@@ -157,6 +157,7 @@ pub struct ServeOpts {
     pub kv_stitch: bool,
     /// optional directory of pre-compiled `.ikv` cartridges mounted at startup (`--ikv-dir`)
     pub ikv_dir: Option<std::path::PathBuf>,
+    pub fixed_stitch_donor: Option<[u8; 32]>,
     /// mandatory HMAC-SHA256 authentication key when `--ikv-dir` is set (`--ikv-key-env`)
     pub ikv_hmac_key: Option<crate::ikv::IkvHmacKey>,
     /// percent of charged step time (each step capped at 4 s) prefill gets while decoders also wait (`--prefill-share`, default 0.6; 0 = W-tick policy only)
@@ -298,6 +299,7 @@ struct Job {
     think_close: Arc<[u32]>,
     loopcd_omega: f32,
     cache_namespace: u64,
+    cartridge_namespace: Option<u64>,
     /// The conversation that owns any approximate saved work this request makes or resumes: a hash of its
     /// `X-Inky-Card-Id` (0 when it sent none, which keeps it out of approximate reuse entirely).
     approx_owner: u64,
@@ -363,6 +365,7 @@ impl Job {
             think_close: Arc::from([]),
             loopcd_omega,
             cache_namespace,
+            cartridge_namespace: None,
             approx_owner: 0,
             side_call: false,
             tool_catalog: None,
@@ -390,6 +393,17 @@ impl Job {
                 self.approx_owner = 0;
                 self.side_call = true;
             }
+        }
+        self
+    }
+
+    fn with_fixed_stitch_donor(mut self, pin: Option<[u8; 32]>, nonce: &str) -> Self {
+        if let Some(pin) = pin {
+            // Cartridge access stays tied to the original principal. Mutable checkpoints are private
+            // to the owner and this pin, so one card cannot bypass another card's planned stitch.
+            self.cartridge_namespace = Some(self.cache_namespace);
+            (self.cache_namespace, self.approx_owner) =
+                fixed_stitch_scope(pin, self.cache_namespace, self.approx_owner, nonce, self.seq);
         }
         self
     }
@@ -3197,7 +3211,7 @@ fn complete_ready_restores(
         }
         if cache.kv_stitch_enabled() {
             let pools = eng.block_pool().borrow();
-            a.stitch_plans = cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, a.n_past).into();
+            a.stitch_plans = cache.plan_stitches(&pools, a.job.cartridge_namespace.unwrap_or(a.job.cache_namespace), &a.job.toks, a.n_past).into();
         }
         a.sync_live_progress();
         if planner.state(c.lane) == crate::scheduler::LaneState::Restoring {
@@ -3225,7 +3239,10 @@ fn complete_ready_restores(
     }
 }
 
-fn complete_ready_ikv_stages(eng: &Engine, cache: &mut ServeBlockCache, lanes: &mut [LaneS]) {
+fn complete_ready_ikv_stages(
+    eng: &Engine, cache: &mut ServeBlockCache, lanes: &mut [LaneS],
+    planner: &mut crate::scheduler::ServeStepPlanner, metrics: &Mutex<Counters>, tick_seq: &mut u64,
+) {
     let mut tbl_ptrs: Vec<Option<(*mut crate::blocks::BlockTable, *mut LaneBlockState)>> =
         Vec::with_capacity(lanes.len());
     let mut guards: Vec<Option<std::cell::RefMut<'_, crate::blocks::BlockTable>>> = Vec::with_capacity(lanes.len());
@@ -3255,6 +3272,15 @@ fn complete_ready_ikv_stages(eng: &Engine, cache: &mut ServeBlockCache, lanes: &
         let l = &mut lanes[c.lane];
         let Some(a) = l.job.as_mut() else { continue };
         a.timing.prep += c.elapsed;
+        if a.job.cartridge_namespace.is_some() {
+            if let Some(tokens) = c.stitched_tokens {
+                eprintln!("[fixed-stitch] req={} applied={} end={}", a.job.seq, tokens, c.heal_start);
+            } else {
+                l.fail(eng, cache, "fixed cartridge stage failed".into(), metrics, tick_seq);
+                planner.on_finish(c.lane);
+                continue;
+            }
+        }
         a.stitch_plans.pop_front();
         if c.corrupt_fallback {
             eprintln!(
@@ -3606,7 +3632,7 @@ fn scheduler_with_mixed(
             #[cfg(test)]
             &mut admissions,
         );
-        complete_ready_ikv_stages(eng, &mut cache, &mut lanes);
+        complete_ready_ikv_stages(eng, &mut cache, &mut lanes, &mut planner, metrics, &mut tick_seq);
         // Collect what the spill writer landed since the last pass: its blocks are free again from here on.
         cache.poll_spill_writes(&mut eng.block_pool().borrow_mut());
         if let Some(st) = spill_telemetry {
@@ -3822,6 +3848,7 @@ fn scheduler_with_mixed(
                     let mut pools = eng.block_pool().borrow_mut();
                     let bound = {
                         let mut tbl = l.lane.block_table().borrow_mut();
+                        l.blocks.cartridge_namespace = j.cartridge_namespace;
                         l.blocks.owner = j.approx_owner;
                         l.blocks.side_call = j.side_call;
                         l.blocks.internal_resume = j.resumed.preemptions > 0;
@@ -3875,10 +3902,16 @@ fn scheduler_with_mixed(
                     // A lane resumed from an approximate start never stitches again: stitches never chain.
                     if restoring_target.is_none() && cache.kv_stitch_enabled() && !lanes[i].blocks.stitched_approx {
                         let pools = eng.block_pool().borrow();
-                        cache.plan_stitches(&pools, j_ns, &j.toks, start).into()
+                        cache.plan_stitches(&pools, j.cartridge_namespace.unwrap_or(j_ns), &j.toks, start).into()
                     } else {
                         VecDeque::new()
                     };
+                if j.cartridge_namespace.is_some() {
+                    for plan in &stitch_plans {
+                        eprintln!("[fixed-stitch] req={} planned={}..{} source={:?}",
+                            j.seq, plan.stitch_start, plan.heal_start, plan.source);
+                    }
+                }
                 // `cached` (and the API's `cached_tokens`) stays exact-only: an approximate resume reports 0, and is
                 // never a singleflight follower or rebind candidate.
                 let approx_resumed = timing.reuse.source == "approx";
@@ -3979,7 +4012,7 @@ fn scheduler_with_mixed(
             #[cfg(test)]
             &mut admissions,
         );
-        complete_ready_ikv_stages(eng, &mut cache, &mut lanes);
+        complete_ready_ikv_stages(eng, &mut cache, &mut lanes, &mut planner, metrics, &mut tick_seq);
         if let Some(st) = spill_telemetry {
             st.sync_from(&cache);
         }
@@ -4017,7 +4050,7 @@ fn scheduler_with_mixed(
                             }
                             if cache.kv_stitch_enabled() {
                                 a.stitch_plans =
-                                    cache.plan_stitches(&pools, a.job.cache_namespace, &a.job.toks, matched_at).into();
+                                    cache.plan_stitches(&pools, a.job.cartridge_namespace.unwrap_or(a.job.cache_namespace), &a.job.toks, matched_at).into();
                             }
                             a.sync_live_progress();
                         }
@@ -4088,6 +4121,11 @@ fn scheduler_with_mixed(
                 while let Some(plan) = lanes[i].job.as_ref().and_then(|a| a.stitch_plans.front().copied()) {
                     let cur_past = lanes[i].job.as_ref().unwrap().n_past;
                     if plan.stitch_start < cur_past {
+                        if lanes[i].job.as_ref().unwrap().job.cartridge_namespace.is_some() {
+                            lanes[i].fail(eng, &mut cache, "fixed cartridge span bypassed".into(), metrics, &mut tick_seq);
+                            planner.on_finish(i);
+                            break;
+                        }
                         lanes[i].job.as_mut().unwrap().stitch_plans.pop_front();
                         continue;
                     }
@@ -4105,6 +4143,13 @@ fn scheduler_with_mixed(
                     };
                     health.end_step_ok(Instant::now());
                     let stitch_elapsed = stitch_began.elapsed();
+                    if lanes[i].job.as_ref().unwrap().job.cartridge_namespace.is_some()
+                        && matches!(outcome, block_cache::StitchStartOutcome::PoolBusy | block_cache::StitchStartOutcome::SourceGone)
+                    {
+                        lanes[i].fail(eng, &mut cache, format!("fixed cartridge stitch refused: {outcome:?}"), metrics, &mut tick_seq);
+                        planner.on_finish(i);
+                        break;
+                    }
                     match outcome {
                         block_cache::StitchStartOutcome::Applied { stitched_tokens, .. } => {
                             let l = &mut lanes[i];
@@ -7224,8 +7269,25 @@ fn derive_cache_namespace(
     u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
 
+fn fixed_stitch_scope(pin: [u8; 32], namespace: u64, owner: u64, nonce: &str, seq: u64) -> (u64, u64) {
+    let mut h = crate::spill::Sha256::new();
+    h.update(b"inky-fixed-stitch-cache-v1");
+    h.update(&pin);
+    h.update(&namespace.to_le_bytes());
+    h.update(&owner.to_le_bytes());
+    if owner == 0 {
+        h.update(nonce.as_bytes());
+        h.update(&seq.to_le_bytes());
+    }
+    let digest = h.finalize();
+    let scope = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    let twin = if owner == 0 { 0 } else { u64::from_le_bytes(digest[8..16].try_into().unwrap()).max(1) };
+    (scope, twin)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CachePolicy {
+    fixed_stitch_donor: Option<[u8; 32]>,
     isolate_cache: bool,
     hide_cached_tokens: bool,
 }
@@ -9840,7 +9902,8 @@ fn chat_with_principal_seq<W: ClientWrite + ?Sized>(
     )
     .with_tool_catalog(tool_catalog.clone())
     .with_think_cap(&cx.think_cap)
-    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req))
+    .with_fixed_stitch_donor(cx.cache_policy.fixed_stitch_donor, &cx.nonce);
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = respond(s, seq, 503, &json!({"inky_request_id": seq, "error": {"message": msg}}).to_string());
@@ -10367,7 +10430,8 @@ fn messages_with_principal_seq<W: ClientWrite + ?Sized>(
     .with_tool_catalog(tool_catalog.clone())
     .with_think_cap(&cx.think_cap)
     .with_no_thinking(no_thinking)
-    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req));
+    .with_card_owner(cx.cache_ns_salt.as_deref().unwrap_or(&cx.nonce), owner_id, request_has_tools(req))
+    .with_fixed_stitch_donor(cx.cache_policy.fixed_stitch_donor, &cx.nonce);
     if enqueue(cx, job).is_err() {
         let msg = "the scheduler stopped";
         let res = anthropic_error(s, seq, 503, "api_error", msg);
@@ -11105,6 +11169,7 @@ pub fn approx_retain_for(o: &ServeOpts) -> bool {
 /// card lease.
 pub fn configure_cache_switches(cache: &mut ServeBlockCache, o: &ServeOpts) {
     cache.set_kv_stitch(o.kv_stitch);
+    cache.set_fixed_stitch_donor(o.fixed_stitch_donor.is_some());
     cache.set_approx_retain(approx_retain_for(o));
     // Internal A/B switch: split every prefill span at its start-point checkpoints, as before.
     cache.set_prefill_through(!crate::engine::switches::env("INK_PREFILL_CKPT_SPLIT"));
@@ -11222,13 +11287,14 @@ fn validate_serve_pre_mode(o: &ServeOpts) -> Result<PreModeServe, (i32, String)>
             // `expected_model_fp` is verified against `eng.persisted_model_fingerprint()` right after
             // `into_engine_mode` completes so both KV4 calibration and any `layout_ok()` `hgemm` fallback
             // are bound into cartridge acceptance before serving begins.
-            let cat = crate::ikv::IkvCatalog::load_dir_optional_fp(
+            let cat = crate::ikv::IkvCatalog::load_dir_pinned(
                 ikv_dir,
                 kvb,
                 expected_vocab,
                 None,
                 effective_no_mpp,
                 hmac_key,
+                o.fixed_stitch_donor,
             )
             .map_err(|e| (2, format!("cannot load --ikv-dir {}: {e}", ikv_dir.display())))?;
             eprintln!(
@@ -11652,7 +11718,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         stream_poll_interval: STREAM_POLL_INTERVAL,
         recorder,
         spill_telemetry: spill_telemetry.clone(),
-        cache_policy: CachePolicy { isolate_cache: o.isolate_cache, hide_cached_tokens: o.hide_cached_tokens },
+        cache_policy: CachePolicy { fixed_stitch_donor: o.fixed_stitch_donor, isolate_cache: o.isolate_cache, hide_cached_tokens: o.hide_cached_tokens },
         dspark_telemetry,
         sparse_topk_cfg: o.sparse_topk.map(|k| (k, o.sparse_anchors)),
         stitch_telemetry: stitch_telemetry.clone(),
@@ -17148,6 +17214,21 @@ mod tests {
     }
 
     #[test]
+    fn fixed_stitch_donor_separates_mutable_cache_by_pin_principal_and_owner() {
+        let scope = |pin, ns, owner, nonce, seq| fixed_stitch_scope([pin; 32], ns, owner, nonce, seq);
+        let named = scope(1, 12, 101, "boot", 1);
+        assert_eq!(named, scope(1, 12, 101, "next-boot", 2));
+        assert_ne!(named, scope(1, 12, 102, "boot", 1));
+        assert_ne!(named, scope(1, 13, 101, "boot", 1));
+        assert_ne!(named, scope(2, 12, 101, "boot", 1));
+        assert_ne!(named.0, named.1);
+        let anon = scope(1, 12, 0, "boot", 1);
+        assert_eq!(anon.1, 0);
+        assert_ne!(anon, scope(1, 12, 0, "boot", 2));
+        assert_ne!(anon, scope(1, 12, 0, "next-boot", 1));
+    }
+
+    #[test]
     fn chat_and_messages_both_bind_jobs_to_the_salted_conversation_twin() {
         let (mut cx, jobs) = admission_test_ctx(1);
         cx.ctx = 4096;
@@ -20922,7 +21003,7 @@ mod tests {
             for is_msg in [false, true] {
                 for stream in [false, true] {
                     let (mut cx, jrx) = admission_test_ctx_with(4, 0, Duration::from_millis(50), 4);
-                    cx.cache_policy = CachePolicy { isolate_cache: false, hide_cached_tokens: hide };
+                    cx.cache_policy = CachePolicy { isolate_cache: false, hide_cached_tokens: hide, ..Default::default() };
                     let cx = Arc::new(cx);
                     let cx2 = cx.clone();
                     let worker = std::thread::spawn(move || {
@@ -21218,6 +21299,7 @@ mod tests {
             sparse_anchors: crate::engine::SPARSE_DEFAULT_ANCHORS,
             sparse_min_ctx: 0,
             kv_stitch: false,
+            fixed_stitch_donor: None,
             ikv_dir: None,
             ikv_hmac_key: None,
             prefill_share: SERVE_PREFILL_SHARE,

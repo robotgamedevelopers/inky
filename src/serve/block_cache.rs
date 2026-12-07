@@ -565,6 +565,7 @@ impl CacheMemoryInterval {
 /// Per-lane Layer 3 tracking state (lives alongside `Lane` inside `LaneS`).
 #[derive(Default, Debug)]
 pub struct LaneBlockState {
+    pub cartridge_namespace: Option<u64>,
     pub namespace: u64,
     pub sealed: Vec<SealedId>,
     pub prompt_len: usize,
@@ -2022,6 +2023,7 @@ pub struct ServeBlockCache {
     spill_write_timeout: Duration,
     spill_full_attn_budget: u64,
     spill_model_fingerprint: u64,
+    fixed_stitch_donor: bool,
     kv_stitch: bool,
     /// Approximate lanes seal into their namespace twin so their own continuation can be resumed (`set_approx_retain`).
     approx_retain: bool,
@@ -2107,6 +2109,7 @@ impl ServeBlockCache {
             spill_write_timeout: DEFAULT_SPILL_WRITE_TIMEOUT,
             spill_full_attn_budget: u64::MAX,
             spill_model_fingerprint: 0,
+            fixed_stitch_donor: false,
             kv_stitch: false,
             approx_retain: false,
             prefill_through: true,
@@ -2125,6 +2128,11 @@ impl ServeBlockCache {
             prior_checkpoint_owners: HashMap::new(),
             next_owner_prior_seq: 1,
         }
+    }
+
+    pub fn set_fixed_stitch_donor(&mut self, fixed: bool) {
+        self.fixed_stitch_donor = fixed;
+        if fixed { self.stitch_index.clear(); }
     }
 
     pub fn set_kv_stitch(&mut self, enabled: bool) {
@@ -2630,7 +2638,7 @@ impl ServeBlockCache {
     }
 
     fn index_retained_start_for_stitch(&mut self, sid: SealedId) {
-        if !self.kv_stitch {
+        if !self.kv_stitch || self.fixed_stitch_donor {
             return;
         }
         let Some(st) = self.starts.get(&sid) else {
@@ -6659,7 +6667,7 @@ impl ServeBlockCache {
                             let Some(cart) = cat.get(cart_idx) else {
                                 continue;
                             };
-                            if cart.is_quarantined() {
+                            if cart.is_quarantined() && !self.fixed_stitch_donor {
                                 continue;
                             }
                             let ctoks = cart.tokens();
@@ -6705,7 +6713,7 @@ impl ServeBlockCache {
                 }
             }
 
-            if let Some(cands) = self.stitch_index.get(&(namespace, h)) {
+            if let Some(cands) = self.stitch_index.get(&(namespace, h)).filter(|_| !self.fixed_stitch_donor) {
                 for &(sid, blk_idx) in cands {
                     let src_anchor = (blk_idx as usize) * BLOCK;
                     let diag = i.wrapping_sub(src_anchor);
@@ -6869,7 +6877,7 @@ impl ServeBlockCache {
             || !plan.heal_start.is_multiple_of(BLOCK)
             || state.written != plan.stitch_start
             || plan.heal_start >= toks.len()
-            || state.namespace != self.ikv_namespace
+            || state.cartridge_namespace.unwrap_or(state.namespace) != self.ikv_namespace
             || pools.full.slab_count() == 0
         {
             return StitchStartOutcome::SourceGone;
@@ -6960,7 +6968,7 @@ impl ServeBlockCache {
                 tx.send(IkvStageJob {
                     lane,
                     stage_seq,
-                    lane_namespace: state.namespace,
+                    lane_namespace: state.cartridge_namespace.unwrap_or(state.namespace),
                     expected_namespace: self.ikv_namespace,
                     catalog: cat,
                     cart_idx,
@@ -7132,6 +7140,7 @@ impl ServeBlockCache {
         plan: &StitchSpanPlan,
     ) -> StitchApplyOutcome {
         if !self.kv_stitch
+            || (self.fixed_stitch_donor && matches!(plan.source, StitchSource::Retained { .. }))
             || plan.stitch_start >= plan.heal_start
             || !plan.stitch_start.is_multiple_of(BLOCK)
             || !plan.heal_start.is_multiple_of(BLOCK)
@@ -7292,7 +7301,7 @@ impl ServeBlockCache {
                 }
             }
             StitchSource::Ikv { cart_idx, src_start } => {
-                if state.namespace != self.ikv_namespace || pools.full.slab_count() == 0 || n_stitch_blks > usable_full
+                if state.cartridge_namespace.unwrap_or(state.namespace) != self.ikv_namespace || pools.full.slab_count() == 0 || n_stitch_blks > usable_full
                 {
                     return StitchApplyOutcome::SourceGone;
                 }
@@ -7331,7 +7340,7 @@ impl ServeBlockCache {
                     staged_slots.push((slot, gen));
                 }
                 let read_res = cart.read_full_span_into_blocks(
-                    state.namespace,
+                    state.cartridge_namespace.unwrap_or(state.namespace),
                     self.ikv_namespace,
                     src_start,
                     n_stitch_blks,
@@ -11021,6 +11030,21 @@ mod tests {
             cache.shutdown(&mut pools);
             assert_zero_pool_leaks(&pools);
         }
+    }
+
+    #[test]
+    fn fixed_stitch_donor_excludes_existing_and_new_live_donors() {
+        let mut pools = BlockPools::with_capacities(160, 96, 1).unwrap();
+        let mut cache = ServeBlockCache::new();
+        cache.set_kv_stitch(true);
+        let span = seed_stitch_donor(&mut cache, &mut pools, 11, 1);
+        assert!(!cache.plan_stitches(&pools, 11, &span, 0).is_empty());
+        cache.set_fixed_stitch_donor(true);
+        assert!(cache.plan_stitches(&pools, 11, &span, 0).is_empty());
+        let other = seed_stitch_donor(&mut cache, &mut pools, 12, 1);
+        assert!(cache.plan_stitches(&pools, 12, &other, 0).is_empty());
+        cache.shutdown(&mut pools);
+        assert_zero_pool_leaks(&pools);
     }
 
     #[test]

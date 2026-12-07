@@ -692,6 +692,7 @@ pub fn copy_full_block_rows(
 /// Compatibility and authenticity requirements enforced at `.ikv` mount/inspect time.
 #[derive(Clone, Default, Debug)]
 pub struct IkvVerifyOpts<'a> {
+    pub raw_sha256: Option<[u8; 32]>,
     pub expected_kvb: Option<u32>,
     pub expected_vocab: Option<u32>,
     pub expected_model_fp: Option<u64>,
@@ -752,6 +753,12 @@ pub(crate) fn verify_and_parse_single_pass<R: PositionalRead>(
     let mut meta_rest = vec![0u8; meta_rest_len];
     reader.read_exact_at_pos(&mut meta_rest, header.tokens_off)?;
 
+    let mut raw_sha = opts.raw_sha256.map(|_| {
+        let mut sha = Sha256::new();
+        sha.update(&first_page);
+        sha.update(&meta_rest);
+        sha
+    });
     let mut hdr_for_hash = first_page;
     hdr_for_hash[SHA256_FIELD_OFF..SHA256_FIELD_OFF + 32].fill(0);
     hdr_for_hash[HMAC_FIELD_OFF..HMAC_FIELD_OFF + 32].fill(0);
@@ -799,6 +806,7 @@ pub(crate) fn verify_and_parse_single_pass<R: PositionalRead>(
         let off = header.full_pages_off + (p as u64) * (page_stride as u64);
         reader.read_exact_at_pos(&mut page_buf, off)?;
         whole_sha.update(&page_buf);
+        if let Some(sha) = &mut raw_sha { sha.update(&page_buf); }
         if let Some(hm) = whole_hmac.as_mut() {
             hm.update(&page_buf);
         }
@@ -816,6 +824,7 @@ pub(crate) fn verify_and_parse_single_pass<R: PositionalRead>(
         let n = ((header.total_file_bytes - cur) as usize).min(tail_pad.len());
         reader.read_exact_at_pos(&mut tail_pad[..n], cur)?;
         whole_sha.update(&tail_pad[..n]);
+        if let Some(sha) = &mut raw_sha { sha.update(&tail_pad[..n]); }
         if let Some(hm) = whole_hmac.as_mut() {
             hm.update(&tail_pad[..n]);
         }
@@ -825,6 +834,11 @@ pub(crate) fn verify_and_parse_single_pass<R: PositionalRead>(
         cur += n as u64;
     }
 
+    if let (Some(sha), Some(pin)) = (raw_sha, opts.raw_sha256) {
+        if !ct_eq_32(&sha.finalize(), &pin) {
+            return Err(IkvError::ChecksumMismatch { context: "fixed .ikv raw file digest" });
+        }
+    }
     let computed_sha = whole_sha.finalize();
     if !ct_eq_32(&computed_sha, &header.file_sha256) {
         return Err(IkvError::ChecksumMismatch { context: "file_sha256" });
@@ -902,6 +916,7 @@ impl MountedIkv {
         Self::open_with_opts(
             path,
             &IkvVerifyOpts {
+                raw_sha256: None,
                 expected_kvb,
                 expected_vocab,
                 expected_model_fp,
@@ -1145,6 +1160,18 @@ impl IkvCatalog {
         expected_no_mpp: bool,
         hmac_key: &IkvHmacKey,
     ) -> Result<Self, String> {
+        Self::load_dir_pinned(dir, expected_kvb, expected_vocab, expected_model_fp, expected_no_mpp, hmac_key, None)
+    }
+
+    pub fn load_dir_pinned(
+        dir: &Path,
+        expected_kvb: u32,
+        expected_vocab: u32,
+        expected_model_fp: Option<u64>,
+        expected_no_mpp: bool,
+        hmac_key: &IkvHmacKey,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         let sym_meta = fs::symlink_metadata(dir)
             .map_err(|e| format!("cannot access --ikv-dir {}: {e}", dir.display()))?;
         if sym_meta.file_type().is_symlink() {
@@ -1157,7 +1184,11 @@ impl IkvCatalog {
             .map_err(|e| e.to_string())?;
 
         let ikv_paths = collect_ikv_files_strict(dir)?;
+        if pin.is_some() && ikv_paths.len() != 1 {
+            return Err("--fixed-stitch-donor requires exactly one .ikv file".into());
+        }
         let verify_opts = IkvVerifyOpts {
+            raw_sha256: pin,
             expected_kvb: Some(expected_kvb),
             expected_vocab: Some(expected_vocab),
             expected_model_fp,
@@ -2234,6 +2265,23 @@ mod tests {
     }
 
     #[test]
+    fn fixed_stitch_donor_verifies_raw_digest_and_exactly_one_signed_file() {
+        let dir = ScopedTestDir::new("fixed");
+        let key = test_hmac_key();
+        let file = dir.path().join("one.ikv");
+        let load = |pin| IkvCatalog::load_dir_pinned(dir.path(), 1, 65536, Some(99), false, &key, Some(pin));
+        assert!(load([0; 32]).is_err());
+        write_synthetic_cartridge_opts(&file, 1, 65536, 99, false, 64, Some(&key));
+        let mut sha = Sha256::new();
+        sha.update(&fs::read(&file).unwrap());
+        let pin = sha.finalize();
+        assert_eq!(load(pin).unwrap().len(), 1);
+        assert!(load([0; 32]).unwrap_err().contains("fixed .ikv raw file digest"));
+        fs::copy(&file, dir.path().join("two.ikv")).unwrap();
+        assert!(load(pin).unwrap_err().contains("exactly one"));
+    }
+
+    #[test]
     fn ikv_single_pass_open_never_rereads_metadata_and_defeats_toctou_mutation() {
         struct SingleReadGuard {
             bytes: RefCell<Vec<u8>>,
@@ -2281,6 +2329,7 @@ mod tests {
         let raw = fs::read(&p).unwrap();
 
         let verify_opts = IkvVerifyOpts {
+            raw_sha256: None,
             expected_kvb: Some(1),
             expected_vocab: Some(65536),
             expected_model_fp: Some(fp),
