@@ -1,5 +1,7 @@
 # inky roadmap
 
+**Maintenance status.** v3.0.7 closed planned Inky development. The tables below preserve the work sequence, experiments and unimplemented proposals at the time they were written. For shipped choices and measured outcomes, see [performance history](PERFORMANCE.md) and the [final release](releases/v3.0.7.md). New engine work continues in [Tachikoma](https://github.com/robotgamedevelopers/tachikoma).
+
 inky serves Inkling 2 Mini to many coding-agent tasks at once from one process on one Apple silicon machine. The design is in [DESIGN.md](DESIGN.md). The work is built bottom up, one layer at a time: a layer's gates are green before the next layer starts, and nothing in "After the first build" starts before layer 8. At Glenn's direction (2026-11-23) the server (layer 5) was built ahead of the block cache and scheduler, so inky can serve as a provider now; layers 3 and 4 follow underneath it.
 
 <!-- The tables between the nova-work markers are generated from roadmap.sexp by nova-roadmap: edit the data and run `nova-roadmap render`. Everything else on this page is written by hand. -->

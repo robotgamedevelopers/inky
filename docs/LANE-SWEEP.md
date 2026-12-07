@@ -1,5 +1,7 @@
 # Layer 6: Candidate Machine Measurements, Replay Sweep & Default Knee
 
+The historical replay rates below count completed replay traffic. For independently graded solutions per hour on the final Flash workload, use the [Fast 24 measurement](PERFORMANCE.md). Replay remains useful for sizing lanes against time to first token, throughput and memory headroom.
+
 For causal replay of tool-return timestamps and branching trajectories, see [Linked replay](LINKED-REPLAY.md).
 
 

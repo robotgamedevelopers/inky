@@ -1,5 +1,7 @@
 # Dispatch trace format (`INK_DISPATCH_TRACE=1`)
 
+For ownership and scheduler model checks, see the [TLA+ trace format](docs/TRACE-FORMAT.md). To associate work with delivered responses, see the [card record format](docs/RECORD-FORMAT.md).
+
 Internal diagnostic, off by default. It needs `--record-dir DIR`. It does not need `INK_REQUEST_FAIRNESS`:
 the trace runs the same `response.sched` transitions but leaves `response.sched` out of the records unless that flag is set.
 Neither one changes a scheduling decision.

@@ -1,5 +1,7 @@
 # Layer 3 & 4 TLA+ Trace Format (`version: 1`)
 
+Use this format for Rust-to-TLA+ conformance. For time spent in live prefill, decode and verify steps, use the separate [server dispatch trace](../TRACE-FORMAT.md).
+
 This document specifies the canonical JSON Lines (`.jsonl`) trace format shared across Layer 3 (per-kind block pools, per-lane block tables, prefix tree, start points, and unsealed tails) and Layer 4 (cache-aware scheduler, admission budget, and cold SSD tier), implemented in [`src/cache_trace.rs`](../src/cache_trace.rs), emitted by [`src/cache_scheduler.rs`](../src/cache_scheduler.rs), and checked in CI by [`scripts/check-cache-traces.sh`](../scripts/check-cache-traces.sh).
 
 Every trace proves that a concrete Rust execution is a valid finite behaviour (`Init /\ [][Next]_vars`) of its TLA+ specification:

@@ -1,11 +1,6 @@
 # Main ruleset
 
-Pull requests and pushes to main run `.github/workflows/ci.yml`: unit tests and a smoke test, nothing else
-(Glenn, 2026-11-25), on GitHub-hosted runners, in about a minute. Everything else (the Go tool suites, every
-TLA+ model and trace check, the slower unit extras, the release-profile build, and every GPU and serve gate on
-the M5 Macs) runs in `.github/workflows/nightly.yml` on the fleet's self-hosted runners, and the dependency
-audit runs daily in `.github/workflows/dependency-audit.yml`. Neither of those reports on a pull request, so
-neither is a required check.
+Pull requests run unit and smoke checks in [ci.yml](../.github/workflows/ci.yml) and the bounded model and trace tier in [tla.yml](../.github/workflows/tla.yml) on hosted runners. The slower models, release build, Go suites and model-backed hardware gates run in [nightly.yml](../.github/workflows/nightly.yml). The dependency audit runs separately. See [Contributing](CONTRIBUTING.md) for local equivalents.
 
 Create an active branch ruleset in **Settings → Rules → Rulesets**. Target
 only `refs/heads/main`. Leave the bypass list empty and restrict deletion
@@ -14,7 +9,7 @@ and require status checks with **Require branches to be up to date before
 merging** enabled. [GitHub ruleset options](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 
 Select these exact status checks and select **GitHub Actions** as each
-check's expected source. They are every job of `ci.yml`, and the same set
+check's expected source. These are the aggregate checks in `ci.yml` and the same set
 `scripts/release_ci.py` (`REQUIRED_JOBS`) waits for on the main push before a release.
 
 - `unit`
