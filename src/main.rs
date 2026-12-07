@@ -1541,6 +1541,8 @@ mod cli_tests {
             select_default_sprint_tier(&mut raw);
             raw
         };
+        assert_eq!(select(&[]), ["inky", "serve", "--flash"]);
+        assert_eq!(select(&["--flash"]), select(&[]));
         for cmd in ["serve", "chat", "run"] {
             assert_eq!(select(&[cmd]), ["inky", cmd, "--flash"]);
             for explicit in ["--flash", "--exact", "--no-preset", "--kv4", "--no-mpp", "--help"] {
@@ -9831,6 +9833,9 @@ fn process_footprint_bytes() -> Option<u64> {
 /// Apply the public default at the command boundary. Explicit tier switches still expand
 /// in argument order inside the parser. File names and prompt text are opaque values.
 fn select_default_sprint_tier(raw: &mut Vec<String>) {
+    if raw.len() == 1 || raw.get(1).is_some_and(|arg| arg == "--flash") {
+        raw.insert(1, "serve".into());
+    }
     let Some(command @ ("serve" | "chat" | "run")) = raw.get(1).map(String::as_str) else { return };
     let mut flags = raw[2..].iter();
     while let Some(flag) = flags.next() {

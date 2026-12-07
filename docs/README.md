@@ -4,7 +4,7 @@
 
 ## Default preset
 
-`inky serve`, `inky run` and `inky chat` use the default preset with a 196,608-token context, low effort, and hidden-state LoopCD at 0.3. The server uses a ten-minute response timeout. Prompt lookup and shifted-span KV stitching are disabled by default. See the [Fast 24 results](releases/v3.0.6.md).
+Run `inky` to start the server. `inky serve`, `inky run` and `inky chat` use the default preset with a 196,608-token context, low effort, and hidden-state LoopCD at 0.3. The server uses a ten-minute response timeout. Prompt lookup and shifted-span KV stitching are disabled by default. See the [Fast 24 results](releases/v3.0.6.md).
 
 Use `inky serve -c 131072 --effort high` to override context and effort, `--kv-stitch` to enable stitching, or `--prompt-lookup` to enable lookup. Add `--lookup-min3 --packed-verify-head` to select the four-token packed verification experiment. Use `--no-prompt-lookup` to disable lookup and its dependent options. On main, `--no-preset` selects the underlying fast configuration. Explicit `--exact`, `--kv4`, `--kv-disk` and `--no-mpp` configurations keep their own behavior when no tier is named.
 

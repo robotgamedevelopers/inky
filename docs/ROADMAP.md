@@ -6,7 +6,7 @@ inky serves Inkling 2 Mini to many coding-agent tasks at once from one process o
 
 ## v3.0.5 experiments
 
-Measure Flash and Pro independently by correctly solved cards per wall-clock hour. Start Flash from the v3.0.4 preset on the frozen Fast 24. Compare guided decode with prompt lookup at the stock window, recording actual verifier dispatches and individual pass changes. Test any winning change on Easy 100. Set a separate matched Pro baseline before changing its context, effort, or feature defaults.
+Measure inky by correctly solved cards per wall-clock hour. Start from the v3.0.4 preset on the frozen Fast 24. Compare guided decode with prompt lookup at the stock window, recording actual verifier dispatches and individual pass changes. Test any winning change on Easy 100. The Pro preset is retired. Reconsider it only if the model or its capabilities change substantially.
 
 ## v3.0.6 candidates
 
@@ -725,7 +725,7 @@ Ideas from Rowan's study of the repo at v2.0.0, Stella Codex's and Emma Gemini's
 | Goodput-adaptive speculation length per lane and batch | ❌ |
 | Shared-prefix attention for many lanes, with a tensor-core cascade | ❌ |
 | M5 tensor-unit kernels for prefill, verify spans and grouped MoE | ❌ |
-| Opt-in sliding-window KV history ablation on Flash and Pro | ❌ |
+| Opt-in sliding-window KV history ablation on the default preset | ❌ |
 | Cross-loop KV sharing or per-loop KV precision | ❌ |
 | Adaptive loop count with continuous depth batching | ❌ |
 | Batch-aware expert-union trimming | ❌ |
