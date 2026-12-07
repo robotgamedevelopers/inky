@@ -4,6 +4,8 @@ The primary measure is native-referee correct cards per wall-clock hour. Use the
 
 The v3.0.4 configuration scored 230.4/hour in its candidate run and 208.7/hour when selected by the final preset. An arm-specific directory appeared in every initial system message and bash tool description. For future comparisons, give each arm a fresh physical workspace with the same visible path, and verify hashes of the actual first request body on every card. Use distinct model and binary checksums and record effective options, tool calls, thinking tokens, real prefills, the last finishers and feature-specific dispatch counts.
 
+The commands below refer to research build `21fe903e`, whose Flash preset used the v3.0.4 defaults. To reproduce that starting point with v3.0.5, use `--flash --loopcd 0.5 --prompt-lookup --lookup-min3 --packed-verify-head`. The [release notes](../releases/v3.0.5.md) record the selected preset and results.
+
 | Question | Matched configurations |
 | --- | --- |
 | Does the experimental binary preserve the baseline? | Official v3.0.4 with explicit `--flash`, versus this binary with `--flash` and all new switches off. |
