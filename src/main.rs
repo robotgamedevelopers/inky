@@ -9816,6 +9816,13 @@ fn main() {
         std::process::exit(2);
     }
     match raw.get(1).map(|s| s.as_str()) {
+        Some("warm-prefix-audit") => {
+            match serve::warm_prefix_audit::run(&raw[2..]) {
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                Err(e) => { eprintln!("warm-prefix-audit: {e}"); std::process::exit(2); }
+            }
+            return;
+        }
         Some("memd") => {
             memd::daemon(&raw[2..]);
             return;

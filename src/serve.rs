@@ -35,6 +35,7 @@ mod scheduler_trace;
 #[cfg(test)]
 mod prompt_lookup_replay;
 mod dispatch_trace;
+pub(crate) mod warm_prefix_audit;
 mod live;
 mod step;
 mod think_cap;
