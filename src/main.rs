@@ -98,6 +98,7 @@ options:
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-greedy-shortlist | --no-loopcd-greedy-shortlist  try four exact candidates on guided greedy rows
   --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
   --raw             do not apply the chat template; print special tokens";
@@ -118,6 +119,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --response-timeout SECS
                     most time one response may take, from its request being read to its last byte,
                     queue wait included (default 3600)
+  --cold-prefix off|shadow|on    Count or coalesce exact cold prompt prefixes (default off)
   --mixed-short-prefill-first | --no-mixed-short-prefill-first
                     favor finishing short prompts when assigning spare rows in mixed steps
   --mixed-loopcd-prefill | --no-mixed-loopcd-prefill
@@ -127,6 +129,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
   --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
   --effort E        default reasoning effort (default low)
+  --reasoning-loop MODE   off (default), observe, or close an exactly repeating thinking message
   --thinking-budget N
                     hard cap on thinking tokens; at the cap thinking is closed and the answer or tool
                     call follows, and the cap is lowered to keep answer room in max_tokens
@@ -134,6 +137,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --q8-four-outputs | --no-q8-four-outputs   Q8 few-token projection experiment
   --loopcd OMEGA    default adaptive LoopCD-Logits contrast weight in [0, 4] (default 0 = disabled)
   --loopcd-hidden W  fixed hidden-state contrast strength in [0, 2] (default 0)
+  --loopcd-greedy-shortlist | --no-loopcd-greedy-shortlist  try four exact candidates on guided greedy rows
   --loopcd-raw-top2 | --no-loopcd-raw-top2  apply the adaptive logit softcap after the top-two reduction
   --record-dir DIR  record requests and response metrics as cards-YYYYMMDD.jsonl in DIR
   --record-max-bytes N
@@ -150,6 +154,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     greedy Markov-only proposal over 2..256 trained-prior tokens (requires a neural --dspark GGUF)
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
   --prompt-lookup | --no-prompt-lookup   draft from the current request's token history (default off)
+  --guided-lookup | --no-guided-lookup   try one lookup draft on a solitary greedy adaptive LoopCD lane
   --lookup-min3 | --no-lookup-min3   require a suffix match of at least three tokens with --prompt-lookup
   --packed-verify-head | --no-packed-verify-head   batch speculative LM-head projections; requires a draft source and MPP
   --draft-k N       draft tokens per verify step (default 3; max 4 with DSpark, 8 with lookup alone)
@@ -315,7 +320,7 @@ fn parse_loopcd_hidden(flag: &str, value: &str) -> Result<f32, String> {
 fn loopcd_experiment_defaults() -> Result<engine::LoopCdExperiment, String> {
     let hidden = std::env::var("INK_EXPERIMENT_LOOPCD_HIDDEN").ok()
         .map(|s| parse_loopcd_hidden("INK_EXPERIMENT_LOOPCD_HIDDEN", &s)).transpose()?.unwrap_or(0.0);
-    Ok(engine::LoopCdExperiment { hidden, raw_top2: engine::switches::env("INK_LOOPCD_RAW_TOP2") })
+    Ok(engine::LoopCdExperiment { hidden, raw_top2: engine::switches::env("INK_LOOPCD_RAW_TOP2"), greedy_shortlist: false })
 }
 
 /// Parse a share in [0, 1] with at most two decimals into a percent.
@@ -588,6 +593,9 @@ fn apply_ink_switches(
     o.queue_wait = ink_queue_wait_secs(read("INK_QUEUE_WAIT_SECS"))?;
     o.gpu_step_timeout = ink_gpu_step_timeout_secs(read("INK_GPU_STEP_TIMEOUT_SECS"))?;
     o.prompt_lookup |= ink_prompt_lookup(read("INK_PROMPT_LOOKUP"))? && !o.suppress_lookup_env;
+    if o.guided_lookup && (!o.prompt_lookup || o.dspark.is_some()) {
+        return Err("--guided-lookup requires --prompt-lookup without --dspark".into());
+    }
     if o.lookup_min3 && !o.prompt_lookup {
         return Err("--lookup-min3 requires --prompt-lookup".into());
     }
@@ -857,9 +865,9 @@ impl SprintTier {
         let (common, server): (&[&str], &[&str]) = match self {
             Self::Flash => (
                 &["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
-                  "--loopcd", "0.5", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
+                  "--loopcd", "0", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
                 &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
-                  "--prompt-lookup", "--lookup-min3", "--packed-verify-head",
+                  "--no-prompt-lookup",
                   "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"],
             ),
             Self::Pro => (
@@ -894,6 +902,7 @@ fn parse_serve(
         key: None,
         queue: 64,
         thinking_budget: 0,
+        reasoning_loop: Default::default(),
         loopcd_omega: 0.0,
         loopcd_experiment: loopcd_experiment_defaults()?,
         record_dir: None,
@@ -917,6 +926,7 @@ fn parse_serve(
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
         suppress_lookup_env: false,
+        guided_lookup: false,
         lookup_min3: false,
         packed_verify_head: false,
         pl_row_cost: prompt_lookup::DEFAULT_ROW_COST,
@@ -939,6 +949,7 @@ fn parse_serve(
         gpu_step_timeout: serve::DEFAULT_GPU_STEP_TIMEOUT,
         mixed_steps: true,
         mixed_experiments: serve::MixedStepExperiments::default(),
+        cold_prefix: serve::ColdPrefixMode::Off,
         echo_thinking: false,
     };
     let mut bind = "127.0.0.1:8090";
@@ -980,16 +991,25 @@ fn parse_serve(
             "--key-env" | "--api-key-env" => o.key = Some(read_header_key(flag, value()?, &read_key)?),
             "--queue" => o.queue = parse_usize(flag, value()?)?,
             "--response-timeout" => o.response_timeout = parse_response_timeout(flag, value()?)?,
+            "--cold-prefix" => o.cold_prefix = match value()? {
+                "off" => serve::ColdPrefixMode::Off,
+                "shadow" => serve::ColdPrefixMode::Shadow,
+                "on" => serve::ColdPrefixMode::On,
+                _ => return Err(format!("{flag} expects off, shadow or on")),
+            },
             "--mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = true,
             "--no-mixed-short-prefill-first" => o.mixed_experiments.short_prefill_first = false,
             "--mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = true,
             "--no-mixed-loopcd-prefill" => o.mixed_experiments.loopcd_prefill = false,
             "--prefill-share" => o.prefill_share = parse_prefill_share(flag, value()?)?,
+            "--reasoning-loop" => o.reasoning_loop = value()?.parse()?,
             "--thinking-budget" => o.thinking_budget = parse_usize(flag, value()?)?,
             "--q8-four-outputs" => o.q8_four_outputs = Some(true),
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(flag, value()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(flag, value()?)?,
+            "--loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = true,
+            "--no-loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = false,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--record-dir" => o.record_dir = Some(std::path::PathBuf::from(value()?)),
@@ -1019,11 +1039,14 @@ fn parse_serve(
             "--no-prompt-lookup" => {
                 o.prompt_lookup = false;
                 o.suppress_lookup_env = true;
+                o.guided_lookup = false;
                 o.lookup_min3 = false;
                 if o.dspark.is_none() {
                     o.packed_verify_head = false;
                 }
             }
+            "--guided-lookup" => o.guided_lookup = true,
+            "--no-guided-lookup" => o.guided_lookup = false,
             "--lookup-min3" => o.lookup_min3 = true,
             "--no-lookup-min3" => o.lookup_min3 = false,
             "--packed-verify-head" => o.packed_verify_head = true,
@@ -1548,21 +1571,55 @@ mod cli_tests {
         let run = select(&["run", "-p", "--pro", "--effort", "high", "-c", "131072"]);
         let (_, opts) = parse_cli_args(&run[1..]).unwrap();
         assert_eq!((opts.prompt.as_str(), opts.effort.as_str(), opts.ctx), ("--pro", "high", 131072));
-        assert_eq!((opts.kv8, opts.loopcd_omega), (true, 0.5));
+        assert_eq!((opts.kv8, opts.loopcd_omega), (true, 0.0));
         let plain = select(&["serve", "--no-preset"]);
         assert!(!parse_serve(&plain[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap().prompt_lookup);
         let serve = select(&["serve", "--lanes", "8", "--loopcd", "0"]);
         let opts = parse_serve(&serve[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
-        assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, true));
+        assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, false));
+    }
+
+    #[test]
+    fn reasoning_loop_modes_remain_explicit() {
+        use serve::ReasoningLoopMode::*;
+        for tier in ["--flash", "--pro"] {
+            assert_eq!(serve_args(&[tier]).unwrap().reasoning_loop, Off);
+            for (value, expected) in [("off", Off), ("observe", Observe), ("close", Close)] {
+                assert_eq!(serve_args(&[tier, "--reasoning-loop", value]).unwrap().reasoning_loop, expected);
+                assert_eq!(serve_args(&["--reasoning-loop", value, tier]).unwrap().reasoning_loop, expected);
+            }
+        }
+        assert!(serve_args(&["--reasoning-loop"]).is_err());
+        assert!(serve_args(&["--reasoning-loop", "restart"]).is_err());
+    }
+
+    #[test]
+    fn greedy_shortlist_is_opt_in_and_overrideable() {
+        for tier in ["--flash", "--pro"] {
+            assert!(!serve_args(&[tier]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(serve_args(&[tier, "--loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(serve_args(&["--loopcd-greedy-shortlist", tier]).unwrap().loopcd_experiment.greedy_shortlist);
+            assert!(!serve_args(&[tier, "--loopcd-greedy-shortlist", "--no-loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
+        }
+    }
+
+    #[test]
+    fn cold_prefix_modes_are_explicit_and_default_off_for_both_presets() {
+        use serve::ColdPrefixMode::{Off, On, Shadow};
+        assert_eq!(serve_args(&["--flash"]).unwrap().cold_prefix, Off);
+        assert_eq!(serve_args(&["--pro"]).unwrap().cold_prefix, Off);
+        assert_eq!(serve_args(&["--cold-prefix", "on"]).unwrap().cold_prefix, On);
+        assert_eq!(serve_args(&["--cold-prefix", "shadow"]).unwrap().cold_prefix, Shadow);
+        assert!(serve_args(&["--cold-prefix", "yes"]).is_err());
     }
 
     #[test]
     fn flash_matches_measured_flags_and_accepts_overrides() {
         assert!(serve_args(&["--swa-window", "65"]).err().unwrap().contains("unknown"));
         let flash = serve_args(&["--flash"]).unwrap();
-        assert_eq!((flash.loopcd_omega, flash.loopcd_experiment.hidden), (0.5, 0.3));
+        assert_eq!((flash.loopcd_omega, flash.loopcd_experiment.hidden), (0.0, 0.3));
         assert!(flash.loopcd_experiment.raw_top2 && flash.q8_four_outputs == Some(true));
-        assert!(flash.prompt_lookup && flash.lookup_min3 && flash.packed_verify_head);
+        assert!(!flash.prompt_lookup && !flash.lookup_min3 && !flash.packed_verify_head);
         assert_eq!(flash.draft_k, 4);
         assert!(flash.mixed_experiments.short_prefill_first && flash.mixed_experiments.loopcd_prefill);
 
@@ -1584,10 +1641,26 @@ mod cli_tests {
         assert!(!custom.loopcd_experiment.raw_top2 && custom.q8_four_outputs == Some(false));
         assert!(!custom.prompt_lookup && !custom.lookup_min3 && !custom.packed_verify_head);
         assert!(!custom.mixed_experiments.short_prefill_first && !custom.mixed_experiments.loopcd_prefill);
-        let lookup = serve_args(&["--flash", "--no-lookup-min3", "--no-packed-verify-head"]).unwrap();
+        let lookup = serve_args(&["--flash", "--prompt-lookup", "--no-lookup-min3", "--no-packed-verify-head"]).unwrap();
         assert!(lookup.prompt_lookup && !lookup.lookup_min3 && !lookup.packed_verify_head);
         let pro_lookup = serve_args(&["--pro", "--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
         assert!(pro_lookup.prompt_lookup && pro_lookup.lookup_min3 && pro_lookup.packed_verify_head);
+    }
+
+    #[test]
+    fn guided_lookup_is_explicit_and_needs_lookup_only_runtime() {
+        let parse = |args: &[&str]| {
+            let mut opts = serve_args(args)?;
+            apply_ink_switches(&mut opts, |_| Err(std::env::VarError::NotPresent))?;
+            Ok::<_, String>(opts.guided_lookup)
+        };
+        assert!(!parse(&["--flash"]).unwrap());
+        assert!(parse(&["--flash", "--guided-lookup"]).is_err());
+        assert!(parse(&["--flash", "--prompt-lookup", "--guided-lookup"]).unwrap());
+        assert!(!parse(&["--flash", "--guided-lookup", "--no-guided-lookup"]).unwrap());
+        assert!(!parse(&["--flash", "--guided-lookup", "--no-prompt-lookup"]).unwrap());
+        assert!(parse(&["--pro", "--guided-lookup"]).is_err());
+        assert!(parse(&["--flash", "--dspark", "draft.gguf", "--guided-lookup"]).is_err());
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {
@@ -3184,6 +3257,8 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
             "--no-q8-four-outputs" => o.q8_four_outputs = Some(false),
             "--loopcd" => o.loopcd_omega = parse_loopcd_omega(a, v()?)?,
             "--loopcd-hidden" => o.loopcd_experiment.hidden = parse_loopcd_hidden(a, v()?)?,
+            "--loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = true,
+            "--no-loopcd-greedy-shortlist" => o.loopcd_experiment.greedy_shortlist = false,
             "--loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = true,
             "--no-loopcd-raw-top2" => o.loopcd_experiment.raw_top2 = false,
             "--max-lanes" => o.max_lanes = Some(parse_usize_positive(a, v()?)?),

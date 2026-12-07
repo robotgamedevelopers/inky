@@ -426,6 +426,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "gguf::tests::multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",
         ),
         (
+            "src/serve.rs",
+            "guided_lookup_matches_canonical_adaptive_decode_on_m5",
+            "tests/nightly.sh",
+            "serve::tests::guided_lookup_matches_canonical_adaptive_decode_on_m5",
+        ),
+        (
             "src/loopcd_tests.rs",
             "hidden_loopcd_verify_uses_guided_target_and_restores_prefix",
             "tests/nightly.sh",

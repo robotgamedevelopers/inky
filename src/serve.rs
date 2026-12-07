@@ -35,9 +35,13 @@ mod scheduler_trace;
 #[cfg(test)]
 mod prompt_lookup_replay;
 mod dispatch_trace;
+mod cold_prefix;
+pub use cold_prefix::ColdPrefixMode;
 mod live;
 mod step;
 mod think_cap;
+mod reasoning_loop;
+pub(crate) use reasoning_loop::ReasoningLoopMode;
 mod timing;
 use live::{classify_surviving_step_phase, LaneView, LiveCounters, StepPhase};
 use block_cache::{
@@ -81,6 +85,7 @@ pub struct ServeOpts {
     pub queue: usize,
     /// default hard cap on thinking tokens before the forced close in `think_cap` (`0` = unlimited)
     pub thinking_budget: usize,
+    pub reasoning_loop: ReasoningLoopMode,
     /// default adaptive LoopCD-Logits contrast weight in `[0, 4]` (`0.0` = disabled)
     pub loopcd_omega: f32,
     pub loopcd_experiment: crate::engine::LoopCdExperiment,
@@ -133,6 +138,7 @@ pub struct ServeOpts {
     /// `--dspark`, n-gram first and the DSpark drafter as the fallback for a lane without a match
     pub prompt_lookup: bool,
     pub suppress_lookup_env: bool,
+    pub guided_lookup: bool,
     pub lookup_min3: bool,
     pub packed_verify_head: bool,
     /// the prompt-lookup cost gate's price of one extra verify row (internal `INK_PL_ROW_COST`; `0` = gate off)
@@ -181,6 +187,7 @@ pub struct ServeOpts {
     /// default on, `INK_MIXED_STEPS=0` opts out)
     pub mixed_steps: bool,
     pub mixed_experiments: MixedStepExperiments,
+    pub cold_prefix: ColdPrefixMode,
     /// render inky's own signed thinking blocks back into a `/v1/messages` prompt (`INK_MESSAGES_ECHO_THINKING`,
     /// internal switch; default off, `1` opts in)
     pub echo_thinking: bool,
@@ -547,6 +554,10 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
         "enabled": true,
         "verify_steps": steps,
         "matched_lanes": matched,
+        "guided_lookup": pl.guided_lookup,
+        "guided_lookup_rounds": ld(&pl.guided_lookup_rounds),
+        "guided_lookup_bonus_rows": ld(&pl.guided_lookup_bonus_rows),
+        "guided_lookup_accepted": ld(&pl.guided_lookup_accepted),
         "min_lookup_order": pl.min_order,
         "short_match_skips": ld(&pl.short_match_skips),
         "matches_per_step": if steps > 0 { matched as f64 / steps as f64 } else { 0.0 },
@@ -570,6 +581,10 @@ fn prompt_lookup_health(pl: &PromptLookupTelemetry) -> Value {
 
 struct PromptLookupTelemetry {
     min_order: usize,
+    guided_lookup: bool,
+    guided_lookup_rounds: AtomicU64,
+    guided_lookup_bonus_rows: AtomicU64,
+    guided_lookup_accepted: AtomicU64,
     short_match_skips: AtomicU64,
     /// Verify batches that ran with prompt lookup.
     steps: AtomicU64,
@@ -606,6 +621,10 @@ impl PromptLookupTelemetry {
     fn new(min_order: usize) -> Self {
         Self {
             min_order,
+            guided_lookup: false,
+            guided_lookup_rounds: AtomicU64::new(0),
+            guided_lookup_bonus_rows: AtomicU64::new(0),
+            guided_lookup_accepted: AtomicU64::new(0),
             short_match_skips: AtomicU64::new(0),
             steps: AtomicU64::new(0),
             matched_lanes: AtomicU64::new(0),
@@ -689,6 +708,7 @@ impl StitchTelemetry {
 /// Under a budget, a turn therefore never reaches its length stop inside a thinking message.
 #[derive(Clone, Debug, Default)]
 struct ThinkBudget {
+    loop_tracker: Option<Box<reasoning_loop::Tracker>>,
     budget: usize,
     in_think: bool,
     /// Thinking tokens so far, over all thinking messages of the turn.
@@ -764,7 +784,7 @@ impl ThinkBudget {
     /// is set once for the whole step, so the step must not reach a token where that ban would start: neither
     /// the end of the budget inside thinking nor the last position a thinking message may open at.
     fn draft_ok(&self, draft_k: usize) -> bool {
-        if self.is_forcing() {
+        if self.is_forcing() || self.loop_close_pending() {
             return false;
         }
         if self.budget == 0 {
@@ -800,7 +820,12 @@ impl ThinkBudget {
             || tok == sp.end_sampling
             || tok == eos);
         let over = self.used >= self.budget || self.room.must_close(at);
-        if self.in_think && self.budget > 0 && over && continues_thinking {
+        let cap_close = self.budget > 0 && over;
+        let loop_close = self.loop_tracker.as_ref().is_some_and(|t| {
+            t.close_pending(at) && tok != sp.c_think
+                && t.max_output.saturating_sub(at) > self.close.len().max(2)
+        });
+        if self.in_think && continues_thinking && (cap_close || loop_close) {
             if self.close.is_empty() {
                 self.forcing.extend([sp.end, sp.msg_model]);
             } else {
@@ -811,14 +836,28 @@ impl ThinkBudget {
             self.in_think = false;
             self.mode = 0;
             self.banned = true;
-            if self.hit_at.is_none() {
-                self.hit_at = Some(self.used);
-                self.newly_hit = true;
+            if cap_close {
+                if self.hit_at.is_none() {
+                    self.hit_at = Some(self.used);
+                    self.newly_hit = true;
+                }
+            } else if let Some(t) = &mut self.loop_tracker {
+                if let Some(alarm) = &mut t.alarm {
+                    alarm.close_at = Some(at + 1);
+                    t.new_close = true;
+                }
             }
             return tok;
         }
         if self.role_stopped {
             return tok;
+        }
+        if let Some(t) = &mut self.loop_tracker {
+            if tok == sp.c_think {
+                t.begin_segment();
+            } else if self.in_think && continues_thinking {
+                t.body_token(tok, self.seen);
+            }
         }
         if sp.is_role_stop(tok) {
             self.in_think = false;
@@ -855,11 +894,30 @@ impl ThinkBudget {
         }
         tok
     }
+    fn with_loop_tracker(mut self, mode: ReasoningLoopMode, max_output: usize) -> Self {
+        if mode != ReasoningLoopMode::Off && !self.banned {
+            self.loop_tracker = Some(Box::new(reasoning_loop::Tracker::new(mode, max_output)));
+        }
+        self
+    }
+
+    fn loop_close_pending(&self) -> bool {
+        self.loop_tracker.as_ref().is_some_and(|t| t.close_pending(self.seen))
+    }
+
     fn take_newly_hit(&mut self) -> bool {
         std::mem::replace(&mut self.newly_hit, false)
     }
     /// Publishes this turn's new cap events to the `/health` counters.
     fn publish(&mut self, live: &LiveCounters) {
+        if let Some(t) = &mut self.loop_tracker {
+            if std::mem::take(&mut t.new_alarm) {
+                live.reasoning_loop_alarms.fetch_add(1, Ordering::Relaxed);
+            }
+            if std::mem::take(&mut t.new_close) {
+                live.reasoning_loop_closes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if self.take_newly_hit() {
             live.think_budget_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -887,6 +945,7 @@ struct LiveJobProgress {
     completion_tokens: usize,
     thinking_tokens: usize,
     answer_tokens: usize,
+    reasoning_loop_alarm: Option<reasoning_loop::Alarm>,
     think_budget_hit: bool,
     think_budget_at: Option<usize>,
     /// `ThinkBudget::forced_span`: the reply tokens the forced thinking close put in.
@@ -920,6 +979,7 @@ impl Default for LiveJobProgress {
             completion_tokens: 0,
             thinking_tokens: 0,
             answer_tokens: 0,
+            reasoning_loop_alarm: None,
             think_budget_hit: false,
             think_budget_at: None,
             think_forced_span: None,
@@ -1284,12 +1344,52 @@ fn grammar_verify_round(
         // round stops there because the committed token is not the drawn one.
         let drawn = if th.is_forcing() { tok } else { g.committed_token(tok) };
         let obs = th.observe_eos(drawn, sp, eos);
-        if obs != tok || stop_tokens(sp, eos).contains(&obs) {
+        if obs != tok || th.loop_close_pending() || stop_tokens(sp, eos).contains(&obs) {
             break;
         }
         g.observe_token(obs, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
     }
     Ok(out)
+}
+
+/// Draw from a canonical adaptive row which has already been softcapped. An unmasked
+/// GPU-gumbel lane normally draws before rewriting tool markers; preserve that order.
+fn guided_greedy_draw(
+    sampler: &mut Sampler, think: &ThinkBudget, grammar: Option<&mut crate::json_grammar::ToolCallGrammar>,
+    row: &[f32], sp: &Specials, vocab: &crate::json_grammar::VocabBytes,
+) -> Result<u32, &'static str> {
+    assert!(sampler.greedy());
+    if sampler.uses_gpu_gumbel() && !grammar.as_ref().is_some_and(|g| g.is_constrained()) {
+        sampler.sample_next_with_ban_and_softcap(row, think.ban_token(sp), 0.0)
+    } else {
+        sample_cpu_row(sampler, think, grammar, row, 0.0, sp, vocab)
+    }
+}
+
+/// Advance the working grammar and thinking budget exactly as decode commits the first
+/// draw. A rewrite, stop, or incorrect proposal cannot supply the prefix for a bonus.
+fn guided_bonus_eligible(
+    first: u32, draft: u32, think: &mut ThinkBudget, mut grammar: Option<&mut crate::json_grammar::ToolCallGrammar>,
+    sp: &Specials, vocab: &crate::json_grammar::VocabBytes, eos: u32,
+) -> bool {
+    if first != draft {
+        return false;
+    }
+    let drawn = match grammar.as_mut() {
+        Some(g) if !think.is_forcing() => g.committed_token(first),
+        _ => first,
+    };
+    let observed = think.observe_eos(drawn, sp, eos);
+    if observed != first || stop_tokens(sp, eos).contains(&observed) {
+        return false;
+    }
+    if think.is_forcing() {
+        return false;
+    }
+    if let Some(g) = grammar {
+        g.observe_token(observed, vocab, sp.msg_model, sp.c_think, sp.c_text, sp.c_tool, sp.end, sp.end_sampling, eos);
+    }
+    true
 }
 
 /// Apply the prompt-lookup [`CostGate`](crate::prompt_lookup::CostGate) to a planned verify step: verify at
@@ -1559,6 +1659,17 @@ impl Active {
         }
     }
 
+    /// A guided lookup can commit at most two draws and retains both positions.
+    fn guided_lookup_ok(&self, max_ctx: usize) -> bool {
+        self.job.loopcd_omega > 0.0
+            && self.sampler.greedy()
+            && self.n_past >= self.pf_end
+            && self.pending.is_some()
+            && self.think.draft_ok(1)
+            && self.job.max.saturating_sub(self.gen) >= 2
+            && max_ctx.saturating_sub(self.n_past.saturating_add(1)) >= 2
+    }
+
     /// Whether the next token may come from a DSpark draft or a GPU Gumbel draw, neither of which can apply a
     /// grammar mask: not inside a masked tool header or JSON body, which sample token by token through
     /// `ToolCallGrammar::allows_token`.
@@ -1598,11 +1709,20 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<u32, &'static str> {
-        let (bad, top) = eng.span_topk(row);
+        let (limit, (bad, top)) = eng.span_sampling_topk(row);
+        let short = limit == crate::sampler::GREEDY_CAND;
+        if short && (!crate::engine::loopcd_experiment().greedy_shortlist || !eng.span_loopcd(row)) {
+            return Err("unexpected short GPU candidate row");
+        }
         let softcap = eng.effective_sampler_softcap(row);
-        match self.sample_topk_list(&top, eng.n_vocab, bad, softcap, sp, vocab)? {
+        match self.sample_topk_prefix(&top, eng.n_vocab, bad, softcap, sp, vocab, limit)? {
             Some(tok) => Ok(tok),
-            None => self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab),
+            None => {
+                if short {
+                    crate::engine::LOOPCD_GREEDY_SHORTLIST_FALLBACK_ROWS.fetch_add(1, Ordering::Relaxed);
+                }
+                self.sample_cpu_token(&eng.span_logits(row), softcap, sp, vocab)
+            }
         }
     }
 
@@ -1627,6 +1747,7 @@ impl Active {
 
     /// One draw from a row's top-k list (`top`, in rank order, of a row of `n_vocab` logits; `bad`: the row
     /// held a non-finite logit), through the request grammar's masks. `Ok(None)`: the list cannot decide.
+    #[cfg(test)]
     fn sample_topk_list(
         &mut self,
         top: &[(f32, u32)],
@@ -1636,14 +1757,21 @@ impl Active {
         sp: &Specials,
         vocab: &crate::json_grammar::VocabBytes,
     ) -> Result<Option<u32>, &'static str> {
+        self.sample_topk_prefix(top, n_vocab, bad, softcap, sp, vocab, crate::sampler::TOPK_CAND)
+    }
+
+    fn sample_topk_prefix(
+        &mut self, top: &[(f32, u32)], n_vocab: usize, bad: bool, softcap: f32,
+        sp: &Specials, vocab: &crate::json_grammar::VocabBytes, limit: usize,
+    ) -> Result<Option<u32>, &'static str> {
         let ban = self.think.ban_token(sp);
         let Some(grammar) = &mut self.tool_grammar else {
-            return self.sampler.sample_next_from_topk(top, n_vocab, bad, ban, softcap);
+            return self.sampler.sample_filtered_prefix(top, n_vocab, bad, ban, softcap, limit, |_| true);
         };
         // Every state has a mask: a JSON body and a header mask every token, the rest only the tool marker.
         let sampled = self
             .sampler
-            .sample_next_filtered_from_topk(top, n_vocab, bad, ban, softcap, |id| grammar.allows_token(id, vocab, sp.end))?;
+            .sample_filtered_prefix(top, n_vocab, bad, ban, softcap, limit, |id| grammar.allows_token(id, vocab, sp.end))?;
         if sampled.is_some() && grammar.is_in_masked_header() {
             // The list's first entry not banned for another reason is the row's unmasked argmax.
             let never = sp.endoftext;
@@ -1711,6 +1839,7 @@ impl Active {
             completion_tokens: self.job.resumed.sent + self.gen.max(usize::from(self.pending.is_some())),
             thinking_tokens: self.think.used,
             answer_tokens: self.think.answer_tokens,
+            reasoning_loop_alarm: self.think.loop_tracker.as_ref().and_then(|t| t.alarm),
             think_budget_hit: self.think.hit_at.is_some(),
             think_budget_at: self.think.hit_at,
             think_forced_span: self.think.forced_span,
@@ -2535,9 +2664,27 @@ fn overlap_host_work_step<'a>(
 
 /// Encode the GPU top-k candidate pass for each `b.lg` row whose lane samples from it; `true` per encoded row.
 fn encode_topk_rows<'a>(eng: &Engine, cb: &CmdBuf, rows: impl Iterator<Item = Option<&'a Active>>) -> Vec<bool> {
-    let want: Vec<bool> = rows.map(|a| a.is_some_and(|a| !a.job.out.cancelled() && a.uses_gpu_topk())).collect();
+    let mut eligible = 0u128;
+    let want: Vec<bool> = rows.enumerate().map(|(k, job)| {
+        let Some(a) = job else { return false };
+        if a.job.out.cancelled() || !a.uses_gpu_topk() { return false; }
+        // Masked tool headers expose a separate counter for their unfiltered winner.
+        // Keep its full-list signed-zero ordering on the existing path.
+        let masked_header = a.tool_grammar.as_ref().is_some_and(|g| g.is_in_masked_header());
+        if eng.span_loopcd(k) && (0.0..1e-5).contains(&a.sampler.temp) && !masked_header {
+            eligible |= 1u128 << k;
+        }
+        true
+    }).collect();
     let idx: Vec<usize> = want.iter().enumerate().filter_map(|(k, &w)| w.then_some(k)).collect();
-    eng.encode_topk_spans(cb, &idx);
+    let shortlist = if crate::engine::loopcd_experiment().greedy_shortlist { eligible } else { 0 };
+    if eligible != 0 {
+        crate::engine::LOOPCD_GREEDY_ELIGIBLE_ROWS.fetch_add(u64::from(eligible.count_ones()), Ordering::Relaxed);
+        if shortlist != 0 {
+            crate::engine::LOOPCD_GREEDY_SHORTLIST_ROWS.fetch_add(u64::from(shortlist.count_ones()), Ordering::Relaxed);
+        }
+    }
+    eng.encode_topk_spans_with_shortlist(cb, &idx, shortlist);
     want
 }
 
@@ -3349,6 +3496,8 @@ fn scheduler(
         prefill_step_cap,
         false,
         MixedStepExperiments::default(),
+        ReasoningLoopMode::Off,
+        ColdPrefixMode::Off,
         #[cfg(test)]
         admissions,
     );
@@ -3373,6 +3522,8 @@ fn scheduler_with_mixed(
     prefill_step_cap: Option<usize>,
     mixed_steps: bool,
     mixed_experiments: MixedStepExperiments,
+    reasoning_loop: ReasoningLoopMode,
+    cold_prefix: ColdPrefixMode,
     #[cfg(test)] mut admissions: Option<&mut Vec<[crate::scheduler::LaneState; 4]>>,
 ) {
     let mut lanes: Vec<LaneS> = (0..nlanes)
@@ -3442,6 +3593,7 @@ fn scheduler_with_mixed(
         PoolWakeSnapshot::capture(&cache, &pools)
     };
     let mut prev_starts_spilled = 0u64;
+    let mut cold_wave = if eng.lora.is_empty() { cold_prefix::Wave::new(cold_prefix, nlanes) } else { None };
     let mut checkpoints_sealed = false;
     let mut last_pool_scan: Option<Instant> = None;
     loop {
@@ -3706,7 +3858,8 @@ fn scheduler_with_mixed(
                         // once per request, not per round and not per emitted token
                         let draft_sampler =
                             Sampler::draft(j.temp, j.top_k, j.top_p, draft_sc, j.seed).with_never(sp.endoftext);
-                        let think = j.think_budget();
+                        let output_room = j.max.min(eng.max_ctx.saturating_sub(j_len.saturating_add(2)));
+                        let think = j.think_budget().with_loop_tracker(reasoning_loop, output_room);
                         let tool_grammar =
                             j.tool_catalog
                                 .as_ref()
@@ -3851,6 +4004,10 @@ fn scheduler_with_mixed(
                         Some((matched_at, cs)) => {
                             debug_assert!(matched_at > a.n_past && l.blocks.written == matched_at);
                             eng.on(&l.lane).set_cs(&cs);
+                            if a.n_past == 0 && cold_wave.as_mut().is_some_and(|w| w.reused(idx, a.job.seq, matched_at)) {
+                                live.cold_prefix_rebinds.fetch_add(1, Ordering::Relaxed);
+                                live.cold_prefix_reused_rows.fetch_add(matched_at as u64, Ordering::Relaxed);
+                            }
                             a.n_past = matched_at;
                             a.cached = matched_at;
                             if a.job.resumed.preemptions == 0 {
@@ -4044,6 +4201,18 @@ fn scheduler_with_mixed(
                 deferred_by_singleflight[cand.lane] = true;
             }
         }
+        if let Some(wave) = &mut cold_wave {
+            let (count, rows) = wave.plan(&prefill_cands, &leaders, |i| {
+                let lane = &lanes[i];
+                let a = lane.job.as_ref()?;
+                (a.job.resumed.preemptions == 0 && !lane.blocks.approx_path && a.cached == 0).then_some(a.job.seq)
+            });
+            live.cold_prefix_opportunities.fetch_add(count, Ordering::Relaxed);
+            live.cold_prefix_candidate_rows.fetch_add(rows, Ordering::Relaxed);
+            for c in &prefill_cands {
+                deferred_by_singleflight[c.lane] |= wave.waits(c.lane);
+            }
+        }
         let mut step_inputs: Vec<crate::scheduler::ServeLaneInput> = lanes
             .iter()
             .enumerate()
@@ -4060,7 +4229,10 @@ fn scheduler_with_mixed(
                 },
             })
             .collect();
-        for input in &mut step_inputs {
+        for (i, input) in step_inputs.iter_mut().enumerate() {
+            if let Some(depth) = cold_wave.as_ref().and_then(|w| w.target(i)) {
+                input.pf_end = input.pf_end.min(depth);
+            }
             input.pf_end = input.pf_end.min(window_span_end(input.n_past, window_slots));
         }
         let gates: Vec<Option<dispatch_trace::WaitReason>> = lanes
@@ -4427,7 +4599,9 @@ fn scheduler_with_mixed(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span_through(
+                        let depth = p0 + t;
+                        let extra = cold_wave.as_ref().is_some_and(|w| w.target(i) == Some(depth));
+                        let retained = cache.finish_prefill_span_through(
                             &mut pools,
                             &mut tbl,
                             &mut l.blocks,
@@ -4435,9 +4609,14 @@ fn scheduler_with_mixed(
                             p0,
                             t,
                             &pf_ckpts[k],
+                            extra,
                             |m| eng.kept_span_state(&l.lane, n_dec + k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
+                        if retained {
+                            cold_wave.as_mut().unwrap().sealed(i, depth);
+                            live.cold_prefix_checkpoints.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -4779,7 +4958,9 @@ fn scheduler_with_mixed(
                         let l = &mut lanes[i];
                         let Some(a) = l.job.as_ref() else { continue };
                         let mut tbl = l.lane.block_table().borrow_mut();
-                        cache.finish_prefill_span_through(
+                        let depth = p0 + t;
+                        let extra = cold_wave.as_ref().is_some_and(|w| w.target(i) == Some(depth));
+                        let retained = cache.finish_prefill_span_through(
                             &mut pools,
                             &mut tbl,
                             &mut l.blocks,
@@ -4787,9 +4968,14 @@ fn scheduler_with_mixed(
                             p0,
                             t,
                             &pf_ckpts[k],
+                            extra,
                             |m| eng.kept_span_state(&l.lane, k, m).expect("the step kept the checkpoint's state"),
                             || eng.on(&l.lane).get_cs(),
                         );
+                        if retained {
+                            cold_wave.as_mut().unwrap().sealed(i, depth);
+                            live.cold_prefix_checkpoints.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 if cache.stats().start_points_saved > before_starts {
@@ -4865,6 +5051,13 @@ fn scheduler_with_mixed(
                     let draft_sc = ds_rt.draft_softcap();
                     // `INK_PROMPT_LOOKUP`: sync each lane's n-gram index and classify the lane, per lane.
                     let mut pl_props: Vec<Option<crate::prompt_lookup::Proposal>> = Vec::new();
+                    // The pilot verifies a single greedy lane one draft at a time. Independent
+                    // canonical decode rows preserve strong-prefix KV for each weak pass.
+                    let guided_pilot = ds_rt.prompt_lookup.as_ref().is_some_and(|pl| pl.guided_lookup)
+                        && ds_rt.drafter.is_none()
+                        && need_dec.len() == 1
+                        && lanes[need_dec[0]].job.as_ref().is_some_and(|a| a.guided_lookup_ok(eng.max_ctx));
+                    let lookup_k = if guided_pilot { ds_rt.draft_k.min(1) } else { ds_rt.draft_k };
                     let dispatch = if let Some(pl_tel) = &ds_rt.prompt_lookup {
                         let mut roles = Vec::with_capacity(need_dec.len());
                         // Each lane's recent acceptance when it drafts, for the cost gate.
@@ -4873,14 +5066,14 @@ fn scheduler_with_mixed(
                             let l = &mut lanes[i];
                             let a = l.job.as_ref().unwrap();
                             let p0 = a.n_past;
-                            let role = if a.n_past < a.pf_end || a.pending.is_none() || a.job.loopcd_omega != 0.0 {
+                            let role = if a.n_past < a.pf_end || a.pending.is_none() || (a.job.loopcd_omega != 0.0 && !guided_pilot) {
                                 PlLaneRole::Blocker
                             } else {
                                 // A masked tool header or JSON body drafts too: its drafts are verified under the grammar mask.
                                 let rem_tokens = a.job.max.saturating_sub(a.gen);
-                                let think_ok = a.think.draft_ok(ds_rt.draft_k);
+                                let think_ok = a.think.draft_ok(lookup_k);
                                 if think_ok && rem_tokens >= 2 {
-                                    let prop = l.pl.propose(a.job.seq, &a.history, ds_rt.draft_k).filter(|proposal| {
+                                    let prop = l.pl.propose(a.job.seq, &a.history, lookup_k).filter(|proposal| {
                                         if proposal.order >= pl_tel.min_order {
                                             return true;
                                         }
@@ -4902,7 +5095,7 @@ fn scheduler_with_mixed(
                             pl_rates.push(None);
                             roles.push(PlLane { lane: i, p0, kv_cap: eng.max_ctx, role });
                         }
-                        let d = plan_prompt_lookup_step(&roles, ds_rt.draft_k, eng.verify_row_capacity(), eng.hgemm);
+                        let d = plan_prompt_lookup_step(&roles, lookup_k, eng.verify_row_capacity(), eng.hgemm);
                         let d = gate_prompt_lookup_step(d, &pl_rates, pl_gate.as_mut().expect("prompt lookup has a cost gate"), pl_tel);
                         if let DecodeStepDispatch::FallbackDecode { reason, .. } = &d {
                             match reason {
@@ -5100,8 +5293,20 @@ fn scheduler_with_mixed(
                                         .map(|(&i, &(p0, _, _))| Span { lane: &lanes[i].lane, p0, t: 1 + k })
                                         .collect();
                                     let began = Instant::now();
-                                    let cb = eng.gpu.cmd();
-                                    if eng.try_encode_verify(&cb, &spans, k).is_err() {
+                                    // This reference pilot saves at most one scheduler turn on acceptance.
+                                    // Both target rows still execute a complete canonical adaptive decode.
+                                    let mut cb = eng.gpu.cmd();
+                                    let prepared = if guided_pilot {
+                                        debug_assert!(k == 1 && matches!(kinds.as_slice(), [SpecKind::Lookup { .. }]));
+                                        eng.record_verify_keep(&spans, k).map(|()| {
+                                            let lane = &lanes[v_lanes[0]];
+                                            let omega = lane.job.as_ref().unwrap().job.loopcd_omega;
+                                            eng.encode_decode_with_omegas(&cb, &[Span { lane: &lane.lane, p0: spans[0].p0, t: 1 }], true, false, &[omega]);
+                                        })
+                                    } else {
+                                        eng.try_encode_verify(&cb, &spans, k)
+                                    };
+                                    if prepared.is_err() {
                                         // Capacity or precondition fallback: release draft blocks and fall back cleanly.
                                         {
                                             let mut pools = eng.block_pool().borrow_mut();
@@ -5136,12 +5341,46 @@ fn scheduler_with_mixed(
                                             &mut cache,
                                             metrics,
                                         );
-                                        if let Err(wait_err) = wait_committed_step_bounded(
-                                            &cb,
-                                            "verify",
-                                            health.gpu_step_timeout(),
-                                            Some(&health),
-                                        ) {
+                                        let mut wait = wait_committed_step_bounded(&cb, "verify", health.gpu_step_timeout(), Some(&health));
+                                        let mut guided_decision = None;
+                                        let mut guided_rows = 1;
+                                        let mut bonus_header_draw = None;
+                                        if guided_pilot && wait.is_ok() {
+                                            let pl = ds_rt.prompt_lookup.as_ref().unwrap();
+                                            pl.guided_lookup_rounds.fetch_add(1, Ordering::Relaxed);
+                                            eng.commit_sketch_updates_for(&cb);
+                                            let l = &mut lanes[v_lanes[0]];
+                                            let a = l.job.as_mut().unwrap();
+                                            eng.keep_guided_lookup_row(&l.lane, 0);
+                                            let mut think = a.think.clone();
+                                            let first = guided_greedy_draw(&mut a.sampler, &think, a.tool_grammar.as_mut(), &eng.span_logits(0), &sp, &vocab_bytes);
+                                            let mut grammar = a.tool_grammar.clone();
+                                            let draft = proposals[0].2.tokens[0];
+                                            let mut decision = first.map(|t| vec![t]);
+                                            if let Ok(t) = first {
+                                                if guided_bonus_eligible(t, draft, &mut think, grammar.as_mut(), &sp, &vocab_bytes, tk.eos)
+                                                    && !a.job.out.cancelled()
+                                                {
+                                                    // Mutable Metal descriptors and activation storage are shared by
+                                                    // the two encodes. Start the bonus only after the anchor is terminal.
+                                                    cb = eng.gpu.cmd();
+                                                    eng.encode_decode_with_omegas(&cb, &[Span { lane: &l.lane, p0: proposals[0].0 + 1, t: 1 }], true, false, &[a.job.loopcd_omega]);
+                                                    cb.commit();
+                                                    wait = wait_committed_step_bounded(&cb, "guided lookup bonus", health.gpu_step_timeout(), Some(&health));
+                                                    guided_rows += 1;
+                                                    if wait.is_ok() {
+                                                        pl.guided_lookup_bonus_rows.fetch_add(1, Ordering::Relaxed);
+                                                        eng.keep_guided_lookup_row(&l.lane, 1);
+                                                        let header_before = grammar.as_ref().filter(|g| g.is_in_masked_header()).map(|g| g.header_masked());
+                                                        decision = guided_greedy_draw(&mut a.sampler, &think, grammar.as_mut(), &eng.span_logits(0), &sp, &vocab_bytes)
+                                                            .map(|bonus| vec![t, bonus]);
+                                                        bonus_header_draw = header_before.zip(grammar.as_ref()).map(|(n, g)| g.header_masked() > n);
+                                                    }
+                                                }
+                                            }
+                                            guided_decision = Some(decision.map_err(String::from));
+                                        }
+                                        if let Err(wait_err) = wait {
                                             let msg = match wait_err {
                                                 GpuWaitError::Terminal(msg) => msg,
                                                 GpuWaitError::NonTerminalTimeout(msg) => {
@@ -5240,7 +5479,9 @@ fn scheduler_with_mixed(
                                         });
                                         let mut span_decisions: Vec<Result<Vec<u32>, String>> =
                                             Vec::with_capacity(v_lanes.len());
-                                        if all_gpu_reject {
+                                        if let Some(decision) = guided_decision {
+                                            span_decisions.push(decision);
+                                        } else if all_gpu_reject {
                                             // Draft logits are laid out per span only when a drafter-q span needs them.
                                             let any_stoch = v_lanes.iter().zip(&kinds).any(|(&i, &kind)| {
                                                 !kind.onehot() && !lanes[i].job.as_ref().unwrap().sampler.greedy()
@@ -5400,7 +5641,7 @@ fn scheduler_with_mixed(
                                             verify_charge = Some(step_time.total());
                                         }
                                         live.step(StepPhase::Verify, step_time.total(), false);
-                                        live.rows(StepPhase::Verify, v_lanes.len() * (1 + k));
+                                        live.rows(StepPhase::Verify, if guided_pilot { guided_rows } else { v_lanes.len() * (1 + k) });
                                         health.record_share(&planner);
 
                                         for (si, ((i, alloc), decision)) in
@@ -5425,6 +5666,11 @@ fn scheduler_with_mixed(
                                                         .saturating_sub(a.gen)
                                                         .min(eng.max_ctx.saturating_sub(p0 + 1));
                                                     for &raw_tok in &raw_emitted {
+                                                        if final_emitted.len() == 1 {
+                                                            if let (Some(refused), Some(g)) = (bonus_header_draw, a.tool_grammar.as_mut()) {
+                                                                g.note_header_draw(refused);
+                                                            }
+                                                        }
                                                         // A round verifies without the grammar's masks: a
                                                         // misplaced tool marker is rewritten here, and the
                                                         // round then stops (`obs != raw_tok`).
@@ -5436,8 +5682,9 @@ fn scheduler_with_mixed(
                                                         // span had its later drafts verified without the mask: stop
                                                         // there. A lane verified under the grammar (`json_lanes`) keeps
                                                         // its whole round.
-                                                        let entered_mask = !json_lanes[si] && !a.next_token_unmasked();
+                                                        let entered_mask = !guided_pilot && !json_lanes[si] && !a.next_token_unmasked();
                                                         if obs != raw_tok
+                                                            || a.think.loop_close_pending()
                                                             || stop.contains(&obs)
                                                             || entered_mask
                                                             || final_emitted.len() >= rem_budget.max(1)
@@ -5519,6 +5766,9 @@ fn scheduler_with_mixed(
                                                             l.pl.record(n_acc_final, k);
                                                         }
                                                         let acc = n_acc_final as u64;
+                                                        if guided_pilot {
+                                                            pl.guided_lookup_accepted.fetch_add(acc, Ordering::Relaxed);
+                                                        }
                                                         match kinds[si] {
                                                             SpecKind::Lookup { order } => {
                                                                 pl.matched_lanes.fetch_add(1, Ordering::Relaxed);
@@ -7813,6 +8063,7 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         ("output_tokens".into(), json!(output_tokens)),
         ("loopcd_default_omega".into(), json!(cx.loopcd_omega)),
         ("loopcd_hidden_strength".into(), json!(crate::engine::loopcd_experiment().hidden)),
+        ("loopcd_greedy_shortlist".into(), json!(crate::engine::loopcd_experiment().greedy_shortlist)),
         ("loopcd_raw_top2".into(), json!(crate::engine::loopcd_experiment().raw_top2)),
         ("recommended_working_set_bytes".into(), json!(cx.budget.recommended_working_set_bytes)),
         ("model_bytes".into(), json!(cx.budget.model_bytes)),
@@ -8063,6 +8314,9 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     // Raw top-two requires a guided decode and positive logit softcap; default omega
     // zero can still produce dispatches via a nonzero per-request override.
     put(&mut obj, "loopcd_logits_blends_total", crate::engine::LOOPCD_LOGITS_BLENDS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_eligible_rows_total", crate::engine::LOOPCD_GREEDY_ELIGIBLE_ROWS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_shortlist_rows_total", crate::engine::LOOPCD_GREEDY_SHORTLIST_ROWS.load(Ordering::Relaxed));
+    put(&mut obj, "loopcd_greedy_shortlist_fallback_rows_total", crate::engine::LOOPCD_GREEDY_SHORTLIST_FALLBACK_ROWS.load(Ordering::Relaxed));
     put(&mut obj, "loopcd_raw_top2_blends_total", crate::engine::LOOPCD_RAW_TOP2_BLENDS.load(Ordering::Relaxed));
     put(&mut obj, "loopcd_hidden_blends_total", crate::engine::LOOPCD_HIDDEN_BLENDS.load(Ordering::Relaxed));
     put(&mut obj, "messages_thinking_echoed_total", messages::THINKING_ECHOED.load(Ordering::Relaxed));
@@ -8075,6 +8329,8 @@ fn live_metrics(cx: &Ctx, now: Instant, os: live::OsMemory) -> serde_json::Map<S
     put(&mut obj, "forced_decode_host_wall_us_total", share.forced_decode_wall_us);
     put(&mut obj, "admit_deferrals_total", live.admit_pool_deferrals.load(Ordering::Relaxed));
     put(&mut obj, "step_deferrals_total", live.step_pool_deferrals.load(Ordering::Relaxed));
+    put(&mut obj, "reasoning_loop_alarms_total", live.reasoning_loop_alarms.load(Ordering::Relaxed));
+    put(&mut obj, "reasoning_loop_closes_total", live.reasoning_loop_closes.load(Ordering::Relaxed));
     put(&mut obj, "think_budget_hits_total", live.think_budget_hits.load(Ordering::Relaxed));
     put(&mut obj, "tool_call_dropped_at_length_total", live.tool_call_dropped_at_length.load(Ordering::Relaxed));
     if let Some(ds) = &cx.dspark_telemetry {
@@ -8922,6 +9178,9 @@ fn write_rejection_entry(
             error_reason: clean_error_reason,
             thinking_tokens: None,
             answer_tokens: None,
+            reasoning_loop_alarm_at: None,
+            reasoning_loop_period: None,
+            reasoning_loop_close_at: None,
             think_budget_hit: None,
             think_budget_at: None,
             think_budget_effective: None,
@@ -9034,6 +9293,7 @@ fn finalize_turn_record(
     let mut prefilled_tokens = (turn.status_code == 200 || done_reached).then_some(turn.prompt_tokens);
     let mut thinking_tokens = turn.reply_counter.used;
     let mut answer_tokens = turn.reply_counter.answer_tokens;
+    let mut reasoning_loop_alarm = None;
     let mut think_budget_hit = false;
     let mut think_budget_at = None;
     let mut think_budget_effective = None;
@@ -9050,6 +9310,7 @@ fn finalize_turn_record(
             thinking_tokens = thinking_tokens.max(prog.thinking_tokens);
             answer_tokens = answer_tokens.max(prog.answer_tokens);
         }
+        reasoning_loop_alarm = prog.reasoning_loop_alarm;
         think_budget_hit = prog.think_budget_hit;
         think_budget_at = prog.think_budget_at;
         think_budget_effective = prog.think_budget_effective;
@@ -9089,7 +9350,12 @@ fn finalize_turn_record(
     // thread, never on the scheduler's. Any turn that generated has one, an error or a cancel included (its
     // `finish_reason` is then null); the forced thinking close is marked as the server's.
     let output = (done_reached || !turn.toks.is_empty()).then(|| {
-        let forced = think_forced_span.map(|(start, len)| (start, len, reply::SERVER_INSERTED_THINK_CLOSE));
+        let close_cause = if reasoning_loop_alarm.is_some_and(|a| a.close_at.is_some()) {
+            "reasoning_loop_close"
+        } else {
+            reply::SERVER_INSERTED_THINK_CLOSE
+        };
+        let forced = think_forced_span.map(|(start, len)| (start, len, close_cause));
         reply::record_output(&cx.tk, &cx.sp, &turn.toks, turn.generation_finish_reason, forced, turn.tools.as_deref())
     });
     rec.record(crate::record::RecordEntry {
@@ -9128,6 +9394,9 @@ fn finalize_turn_record(
             error_reason: turn.error_reason,
             thinking_tokens: gen_tracked.then_some(thinking_tokens),
             answer_tokens: gen_tracked.then_some(answer_tokens),
+            reasoning_loop_alarm_at: reasoning_loop_alarm.map(|a| a.at),
+            reasoning_loop_period: reasoning_loop_alarm.map(|a| a.period),
+            reasoning_loop_close_at: reasoning_loop_alarm.and_then(|a| a.close_at),
             think_budget_hit: gen_tracked.then_some(think_budget_hit),
             think_budget_at: if gen_tracked && think_budget_hit { think_budget_at } else { None },
             think_budget_effective: think_budget_effective.filter(|_| gen_tracked),
@@ -11338,7 +11607,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
             o.draft_k,
             eng.verify_row_capacity()
         );
-        let pl = Arc::new(PromptLookupTelemetry::new(lookup_order));
+        let pl = Arc::new(PromptLookupTelemetry { guided_lookup: o.guided_lookup, ..PromptLookupTelemetry::new(lookup_order) });
         Some(DsparkRuntime {
             drafter: None,
             draft_k: o.draft_k,
@@ -11532,6 +11801,8 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
         o.prefill_step_cap,
         o.mixed_steps,
         o.mixed_experiments,
+        o.reasoning_loop,
+        o.cold_prefix,
         #[cfg(test)]
         None,
     );
@@ -14495,6 +14766,82 @@ mod tests {
         out
     }
 
+    #[test]
+    fn reasoning_loop_commits_only_thinking_and_marks_a_real_close() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let token = tk.encode("x", false)[0];
+        for mode in [ReasoningLoopMode::Off, ReasoningLoopMode::Observe, ReasoningLoopMode::Close] {
+            let mut th = ThinkBudget::new(0).with_loop_tracker(mode, 5000);
+            for marker in [sp.c_tool, sp.c_text] {
+                th.observe(marker, &sp);
+                for _ in 0..300 { assert_eq!(th.observe(token, &sp), token); }
+            }
+            assert!(th.loop_tracker.as_ref().and_then(|t| t.alarm).is_none());
+            for marker in [sp.msg_model, sp.c_think] { th.observe(marker, &sp); }
+            for _ in 0..255 { assert_eq!(th.observe(token, &sp), token); }
+            assert!(th.loop_tracker.as_ref().and_then(|t| t.alarm).is_none());
+            assert_eq!(th.observe(token, &sp), token, "the last matching token was genuinely generated");
+            let at = th.seen;
+            let alarm = th.loop_tracker.as_ref().and_then(|t| t.alarm);
+            assert_eq!(alarm.map(|a| (a.at, a.period)), (mode != ReasoningLoopMode::Off).then_some((at, 1)));
+            let intervention = mode == ReasoningLoopMode::Close;
+            assert_eq!(th.draft_ok(4), !intervention);
+            // A resumed stream keeps the alarm; simulator copies do not publish events for the real lane.
+            let mut copy = th.clone();
+            assert_eq!(copy.observe(token, &sp), if intervention { sp.end } else { token });
+            assert_eq!(th.observe(token, &sp), if intervention { sp.end } else { token });
+            if intervention {
+                assert_eq!(th.forced_span, Some((at, 2)));
+                assert_eq!(th.observe(token, &sp), sp.msg_model);
+                assert_eq!(th.ban_token(&sp), Some(sp.c_think));
+                assert_eq!(th.observe(sp.c_tool, &sp), sp.c_tool);
+                assert_eq!(th.observe(token, &sp), token);
+            }
+            assert_eq!(th.hit_at, None, "a repetition intervention is separate from the thinking cap");
+            let live = LiveCounters::default();
+            th.publish(&live);
+            th.publish(&live);
+            assert_eq!(live.think_budget_hits.load(Ordering::Relaxed), 0);
+            assert_eq!(live.reasoning_loop_alarms.load(Ordering::Relaxed), u64::from(mode != ReasoningLoopMode::Off));
+            assert_eq!(live.reasoning_loop_closes.load(Ordering::Relaxed), u64::from(intervention));
+        }
+    }
+
+    #[test]
+    fn reasoning_loop_respects_boundaries_natural_exits_and_output_limit() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let token = tk.encode("x", false)[0];
+        let mut base = ThinkBudget::new(0).with_loop_tracker(ReasoningLoopMode::Close, 6000);
+        for _ in 0..2 {
+            base.observe(sp.c_think, &sp);
+            for _ in 0..200 { base.observe(token, &sp); }
+            base.observe(sp.end, &sp);
+        }
+        assert!(base.loop_tracker.as_ref().unwrap().alarm.is_none(), "independent segments");
+        base.observe(sp.c_think, &sp);
+        for _ in 0..256 { base.observe(token, &sp); }
+        assert!(base.loop_close_pending());
+        for exit in [sp.end, sp.end_sampling, sp.msg_user, sp.msg_model, sp.c_tool, sp.c_text, tk.eos] {
+            let mut t = base.clone();
+            assert_eq!(t.observe_eos(exit, &sp, tk.eos), exit);
+            assert!(t.loop_tracker.as_ref().unwrap().alarm.unwrap().close_at.is_none());
+            assert!(t.forced_span.is_none());
+        }
+        for remaining in 0..=2 {
+            let mut t = base.clone();
+            t.loop_tracker.as_mut().unwrap().max_output = t.seen + remaining;
+            assert_eq!(t.observe(token, &sp), token);
+            assert!(t.forced_span.is_none(), "never force a partial close or consume all answer room");
+        }
+        // When both interventions would fire on this token, the ordinary budget keeps its cause.
+        base.budget = base.used;
+        assert_eq!(base.observe(token, &sp), sp.end);
+        assert!(base.hit_at.is_some());
+        assert!(base.loop_tracker.as_ref().unwrap().alarm.unwrap().close_at.is_none());
+    }
+
     /// Every token that ends a thinking message is kept when it arrives exactly at the budget or exactly where
     /// the room runs out: none of them is a cap hit, none is overwritten by the close.
     #[test]
@@ -15727,6 +16074,7 @@ mod tests {
                 "mixed_short_prefill_changed_steps_total": 0,
                 "loopcd_default_omega": 0.0,
                 "loopcd_hidden_strength": 0.0,
+                "loopcd_greedy_shortlist": false,
                 "loopcd_raw_top2": false,
                 "recommended_working_set_bytes": b.recommended_working_set_bytes,
                 "model_bytes": b.model_bytes,
@@ -18158,6 +18506,8 @@ mod tests {
                 Some(256),
                 mixed,
                 MixedStepExperiments::default(),
+                ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             let toks = client.join().unwrap();
@@ -18315,6 +18665,8 @@ mod tests {
                 None,
                 false,
                 MixedStepExperiments::default(),
+                ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             client.join().unwrap()
@@ -20832,6 +21184,7 @@ mod tests {
             key: None,
             queue: 4,
             thinking_budget: 0,
+            reasoning_loop: ReasoningLoopMode::Off,
             loopcd_omega: 0.0,
             loopcd_experiment: Default::default(),
             record_dir: None,
@@ -20855,6 +21208,7 @@ mod tests {
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
             suppress_lookup_env: false,
+            guided_lookup: false,
             lookup_min3: false,
             packed_verify_head: false,
             pl_row_cost: crate::prompt_lookup::DEFAULT_ROW_COST,
@@ -20877,6 +21231,7 @@ mod tests {
             gpu_step_timeout: DEFAULT_GPU_STEP_TIMEOUT,
             mixed_steps: false,
             mixed_experiments: MixedStepExperiments::default(),
+            cold_prefix: ColdPrefixMode::Off,
             echo_thinking: true,
         };
         let (code, msg) = validate_serve_pre_mode(&opts).err().expect("bad model must fail pre-mode");
@@ -21104,6 +21459,121 @@ mod tests {
         a.commit_sampled_token(sp.c_tool, sp, &vocab, tk.eos);
         assert!(a.tool_grammar.as_ref().unwrap().is_in_json());
         a
+    }
+
+    #[test]
+    fn guided_lookup_requires_two_reply_and_context_slots() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let mut a = json_lane(&tk, &sp, 0.0, 7);
+        a.job.loopcd_omega = 0.5;
+        a.pending = Some(sp.c_tool);
+        a.pf_end = 8;
+        a.n_past = 8;
+        a.job.max = 10;
+        a.gen = 8;
+        assert!(a.guided_lookup_ok(11));
+        assert!(!a.guided_lookup_ok(10));
+        a.gen = 9;
+        assert!(!a.guided_lookup_ok(11));
+        a.gen = 8;
+        a.n_past = 7;
+        assert!(!a.guided_lookup_ok(11));
+        a.n_past = 8;
+        a.sampler = Sampler::new(0.9, 0, 1.0, 0.0, 7);
+        assert!(!a.guided_lookup_ok(11));
+    }
+
+    #[test]
+    fn guided_lookup_greedy_masks_stop_and_bonus_match_two_decode_draws() {
+        let tk = Tokenizer::for_byte_test();
+        let sp = test_sp(&tk);
+        let vocab = crate::json_grammar::VocabBytes::from_tokenizer(&tk);
+        let open = tk.encode("{", false)[0];
+        let quote = tk.encode("\"", false)[0];
+        let mut anchor = vec![-4.0; tk.vocab_len()];
+        let mut bonus = anchor.clone();
+        anchor[sp.end as usize] = 100.0;
+        anchor[open as usize] = 60.0;
+        bonus[sp.end as usize] = 100.0;
+        bonus[quote as usize] = 59.0;
+
+        let mut plain = json_lane(&tk, &sp, 0.0, 7);
+        let want_first = plain.sample_cpu_token(&anchor, 0.0, &sp, &vocab).unwrap();
+        plain.commit_sampled_token(want_first, &sp, &vocab, tk.eos);
+        let want_bonus = plain.sample_cpu_token(&bonus, 0.0, &sp, &vocab).unwrap();
+
+        let mut pilot = json_lane(&tk, &sp, 0.0, 7);
+        let mut grammar = pilot.tool_grammar.clone();
+        let mut think = pilot.think.clone();
+        let first = guided_greedy_draw(&mut pilot.sampler, &think, grammar.as_mut(), &anchor, &sp, &vocab).unwrap();
+        assert_eq!((first, want_first), (open, open));
+        assert!(!guided_bonus_eligible(first, quote, &mut think, grammar.as_mut(), &sp, &vocab, tk.eos));
+        assert!(guided_bonus_eligible(first, open, &mut think, grammar.as_mut(), &sp, &vocab, tk.eos));
+        assert_eq!(guided_greedy_draw(&mut pilot.sampler, &think, grammar.as_mut(), &bonus, &sp, &vocab).unwrap(), want_bonus);
+        assert_eq!(want_bonus, quote);
+        assert!(!guided_bonus_eligible(tk.eos, tk.eos, &mut think, None, &sp, &vocab, tk.eos));
+
+        // These are post-softcap adaptive logits. A second tanh would collapse both large
+        // values to the same float, making the smaller id win.
+        let mut peaked = vec![-4.0; tk.vocab_len()];
+        peaked[1] = 100.0;
+        peaked[2] = 101.0;
+        let mut sampler = Sampler::new(0.0, 0, 1.0, 1.0, 0);
+        assert_eq!(guided_greedy_draw(&mut sampler, &think, None, &peaked, &sp, &vocab), Ok(2));
+        let recapped: Vec<_> = peaked.iter().map(|x| x.tanh()).collect();
+        assert_eq!(guided_greedy_draw(&mut sampler, &think, None, &recapped, &sp, &vocab), Ok(1));
+    }
+
+    /// Compare the actual served greedy token stream, finish reason and receipts on the
+    /// same GGUF. A dormant flag or a probe that never matches is a failed parity gate.
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF and an authorized M5 inference window"]
+    fn guided_lookup_matches_canonical_adaptive_decode_on_m5() {
+        let model = std::env::var("INKY_TEST_MODEL").unwrap_or_else(|_| crate::default_model());
+        let run = |enabled| {
+            let eng = Engine::load(&model, 2048);
+            eng.ensure_batch(eng.chunk);
+            eng.ensure_dbatch(2);
+            eng.reserve_loopcd_weak(1);
+            eng.init_serve_block_pools(1u64 << 30, 1);
+            let tk = Tokenizer::load(&eng.g);
+            eng.set_never_token(tk.endoftext());
+            let sp = test_sp(&tk);
+            let mut prompt = vec![sp.msg_user, sp.c_text];
+            prompt.extend(tk.encode("Copy exactly with no commentary: red green blue red green blue red green blue red green blue red green blue", false));
+            prompt.extend([sp.end, sp.msg_model, sp.c_text]);
+            let (jtx, jrx) = channel::<Job>();
+            let admission = AdmissionGate::new(1, 1, TEST_HANG_GUARD);
+            let (out, events) = job_events();
+            jtx.send(Job::new(1, Instant::now(), prompt, 48, 0.0, 0, 1.0, 7, 0, 0.5, 0, out, admission.try_acquire().unwrap())).unwrap();
+            let collector = std::thread::spawn(move || {
+                let mut tokens = Vec::new();
+                loop {
+                    match events.recv_timeout(Duration::from_secs(120)).unwrap() {
+                        Ev::Tok(t) => tokens.push(t),
+                        Ev::Alive => {}
+                        Ev::Done { reason, .. } => { drop(jtx); return (tokens, reason); }
+                        Ev::Err(e) | Ev::Failed(e) => panic!("guided lookup parity request failed: {e}"),
+                    }
+                }
+            });
+            let pl = Arc::new(PromptLookupTelemetry { guided_lookup: enabled, ..PromptLookupTelemetry::new(1) });
+            let rt = DsparkRuntime {
+                drafter: None, draft_k: 1, pl_row_cost: 0.0, prompt_lookup: Some(pl.clone()),
+                telemetry: Arc::new(DsparkTelemetry::with_prompt_lookup(1, Some(pl.clone()))),
+            };
+            scheduler(&eng, &tk, sp, 1, jrx, Arc::new(AtomicUsize::new(0)), &Mutex::new(Counters::new(Instant::now())),
+                ServeBlockCache::new(), None, None, Arc::new(SchedulerHealth::new(Instant::now())),
+                Arc::new(LiveCounters::default()), Some(&rt), step::SERVE_PREFILL_SHARE, None, None);
+            (collector.join().unwrap(), pl)
+        };
+        let (reference, inactive) = run(false);
+        let (candidate, active) = run(true);
+        assert_eq!(reference, candidate);
+        assert_eq!(inactive.guided_lookup_rounds.load(Ordering::Relaxed), 0);
+        assert!(active.guided_lookup_accepted.load(Ordering::Relaxed) > 0, "fixture must actually accept a guided proposal");
+        assert_eq!(active.guided_lookup_accepted.load(Ordering::Relaxed), active.guided_lookup_bonus_rows.load(Ordering::Relaxed));
     }
 
     /// The grammar's verdict on every token: two grammars in the same state agree everywhere.
@@ -26370,7 +26840,7 @@ mod tests {
             json!({"accept_len_hist":[0,5,0,7,4,0,0,0,0],"acceptance_rate":0.65625,"accepted":42,"blocked_fallbacks":0,
                 "dspark_fallback_lanes":0,"enabled":true,"filler_accepted":0,"filler_lanes":5,"json_accepted":0,"json_lanes":0,
                 "match_len_hist":[0,9,0,2,0,3,0,0,2],"matched_lanes":16,"matches_per_step":1.7777777777777777,
-                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9,"min_lookup_order":1,"short_match_skips":0}),
+                "no_match_fallbacks":5,"pinned_lanes":0,"proposed":64,"verify_steps":9,"min_lookup_order":1,"short_match_skips":0,"guided_lookup":false,"guided_lookup_rounds":0,"guided_lookup_bonus_rows":0,"guided_lookup_accepted":0}),
             "gate off: the prompt_lookup counters as at db68d85"
         );
 
@@ -31189,6 +31659,8 @@ mod tests {
                 Some(64),
                 true,
                 MixedStepExperiments { short_prefill_first: false, loopcd_prefill: mixed_loopcd_prefill },
+                ReasoningLoopMode::Off,
+                ColdPrefixMode::Off,
                 None,
             );
             let (toks0, toks1, sched0) = collector.join().unwrap();

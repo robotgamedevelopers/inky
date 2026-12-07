@@ -12,7 +12,8 @@ Performance on the Fast 24 [coding benchmark](https://github.com/robotgamedevelo
 
 | configuration | correct cards/hour |
 | --- | :---: |
-| v3.0.4 `--flash` (24/24) | **230.4 (+66.9%)** |
+| v3.0.5 `--flash` (24/24 both runs) | **208.4–267.2** |
+| v3.0.4 `--flash` (24/24) | 215.1 |
 | v3.0.3 (23/24) | 138.0 |
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude, [Eris](https://github.com/Eriskii/erisinky), [Chris Patil](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning), and [Youssof Altoukhi](https://github.com/youssofal/MTPLX).

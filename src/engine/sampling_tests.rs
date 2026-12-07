@@ -476,7 +476,7 @@ fn metal_dspark_reject_onehot_drafts_keep_the_target_distribution() {
 
 /// Runs `k_topk_cand1` then `k_topk_cand2` over `rows` in one encoder, as `Engine::encode_topk_spans` does,
 /// and returns each row's decoded `(nonfinite, candidates)`.
-fn topk_rows(gpu: &Gpu, rows: &[Vec<f32>]) -> Vec<(bool, Vec<(f32, u32)>)> {
+fn topk_rows(gpu: &Gpu, rows: &[Vec<f32>], limit: usize) -> Vec<(bool, Vec<(f32, u32)>)> {
     let width = rows.iter().map(Vec::len).max().unwrap();
     let words = super::topk_row_words(width);
     let tk = rows.len() * width;
@@ -497,11 +497,19 @@ fn topk_rows(gpu: &Gpu, rows: &[Vec<f32>]) -> Vec<(bool, Vec<(f32, u32)>)> {
                 nchunks: nchunks as u32,
                 part_off: base as u32,
                 out_off: (base + nchunks * super::TOPK_ROW) as u32,
-                pad: [0; 3],
+                candidates: limit as u32,
+                pad: [0; 2],
             },
             nchunks,
         )
     };
+    if limit < crate::sampler::TOPK_CAND {
+        for r in 0..rows.len() {
+            let (a_row, _) = args(r);
+            // Reproduce reuse after a longer result: the short merge must terminate the list.
+            unsafe { a.cast::<u32>().add(a_row.out_off as usize + 1 + 2 * limit).write(0xffff_ffff) };
+        }
+    }
     let cb = gpu.cmd();
     let e = Enc::new(&cb);
     e.buf(&arena, 0, 2);
@@ -529,9 +537,30 @@ fn topk_rows(gpu: &Gpu, rows: &[Vec<f32>]) -> Vec<(bool, Vec<(f32, u32)>)> {
             let out = unsafe {
                 std::slice::from_raw_parts(a.cast::<u32>().add(args.out_off as usize), super::TOPK_ROW)
             };
+            assert_eq!(out[super::TOPK_ROW - 1], limit as u32);
             crate::sampler::decode_topk_row(out)
         })
         .collect()
+}
+
+#[test]
+fn metal_four_candidates_match_full_row() {
+    if !metal_device_runs_compute() { return; }
+    let gpu = Gpu::new(&sampling_region_src(), &["k_topk_cand1", "k_topk_cand2"]);
+    let mut row = vec![-1.0; 4099];
+    for (id, value) in [(0, -0.0), (2, 0.0), (2047, 0.0), (2048, 4.0), (4098, 3.0)] {
+        row[id] = value;
+    }
+    let mut invalid = row.clone();
+    invalid[4000] = f32::NAN;
+    let rows = vec![row, invalid, vec![-0.0, 0.0]];
+    let limit = crate::sampler::GREEDY_CAND;
+    for (input, (bad, top)) in rows.iter().zip(topk_rows(&gpu, &rows, limit)) {
+        let (expected_bad, all) = crate::sampler::topk_reference(input);
+        assert_eq!(bad, expected_bad);
+        let bits = |p: &(f32, u32)| (p.0.to_bits(), p.1);
+        assert_eq!(top.iter().map(bits).collect::<Vec<_>>(), all.iter().take(limit).map(bits).collect::<Vec<_>>());
+    }
 }
 
 /// Functional (needs a Metal GPU; skipped without one): the GPU top-65 lists equal the CPU's
@@ -601,7 +630,7 @@ fn metal_topk_candidates_match_cpu_reference() {
     allbad[5] = f32::INFINITY;
     rows.push(allbad);
 
-    let got = topk_rows(&gpu, &rows);
+    let got = topk_rows(&gpu, &rows, crate::sampler::TOPK_CAND);
     for (r, (row, (gbad, gtop))) in rows.iter().zip(&got).enumerate() {
         let (wbad, wtop) = crate::sampler::topk_reference(row);
         assert_eq!(*gbad, wbad, "row {r} (n={}) nonfinite flag", row.len());

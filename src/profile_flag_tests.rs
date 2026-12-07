@@ -35,8 +35,10 @@ fn check(features: &[Feature], tier: &str, preset_first: bool) {
     let opts = result.unwrap_or_else(|e| panic!("{words:?}: {e}"));
     assert_eq!(serve::validate_effort(&opts.effort).unwrap(), if tier == "--flash" { "0" } else { "0.99" });
     for f in FEATURES {
-        let preset_default = tier == "--flash" && !f.args.contains(&"--dspark");
-        let requested = preset_default || features.iter().any(|s| s.args == f.args);
+        let flash_disables = matches!(f.args[0], "--loopcd" | "--prompt-lookup");
+        let preset_default = tier == "--flash" && !flash_disables && f.args[0] != "--dspark";
+        let explicit = features.iter().any(|s| s.args == f.args);
+        let requested = preset_default || (explicit && (tier != "--flash" || preset_first || !flash_disables));
         assert_eq!((f.active)(&opts), requested, "unexpected effective state for {:?} in {words:?}", f.args);
     }
 }
@@ -56,4 +58,22 @@ fn profile_flags_preserve_each_other_in_both_orders() {
             check(FEATURES, tier, first);
         }
     }
+}
+
+#[test]
+fn flash_experiments_can_be_selected_together_and_removed_individually() {
+    let parse = |flags: &[&str]| {
+        let args = flags.iter().map(|&flag| flag.to_owned()).collect::<Vec<_>>();
+        let mut o = parse_serve(&args, 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        apply_ink_switches(&mut o, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        (o.guided_lookup, o.loopcd_experiment.greedy_shortlist, o.cold_prefix, o.reasoning_loop)
+    };
+    let mut args = vec!["--flash", "--draft-k", "1"];
+    assert_eq!(parse(&args), (false, false, serve::ColdPrefixMode::Off, serve::ReasoningLoopMode::Off));
+    args.extend(["--prompt-lookup", "--guided-lookup", "--loopcd-greedy-shortlist", "--cold-prefix", "on", "--reasoning-loop", "close"]);
+    assert_eq!(parse(&args), (true, true, serve::ColdPrefixMode::On, serve::ReasoningLoopMode::Close));
+    args.extend(["--no-loopcd-greedy-shortlist", "--reasoning-loop", "observe"]);
+    assert_eq!(parse(&args), (true, false, serve::ColdPrefixMode::On, serve::ReasoningLoopMode::Observe));
+    args.extend(["--no-guided-lookup", "--cold-prefix", "shadow"]);
+    assert_eq!(parse(&args), (false, false, serve::ColdPrefixMode::Shadow, serve::ReasoningLoopMode::Observe));
 }

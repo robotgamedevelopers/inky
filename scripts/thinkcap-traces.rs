@@ -118,6 +118,12 @@ include!("specials_extracted.rs");
 #[path = "think_cap.rs"]
 mod think_cap;
 
+// The trace has no recorder for repetition telemetry.
+#[allow(dead_code)]
+#[path = "reasoning_loop.rs"]
+mod reasoning_loop;
+use reasoning_loop::ReasoningLoopMode;
+
 include!("think_budget_extracted.rs");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +352,8 @@ fn run_extracted_verify_loop(
     // The walk drives a DSpark round (drafts verified without the grammar mask), so the lane is not one of
     // prompt lookup's grammar-verified `json_lanes` and a round stops where the lane enters JSON.
     let json_lanes = [false];
+    let guided_pilot = false;
+    let bonus_header_draw = None;
     let si = 0usize;
     include!("verify_commit_extracted.rs");
     final_emitted
@@ -399,7 +407,9 @@ impl Harness {
         let stop_ids = [tk.eos, sp.end_sampling, sp.msg_user, sp.msg_system, sp.msg_tool];
         let bridge: Vec<u32> = vec![Tok::BridgeTok.to_id(&sp); bridge_len];
         let pol = think_cap::ThinkCapPolicy::new(answer_room, &bridge, &sp);
-        let think = ThinkBudget::with_policy(req_budget, max_gen, pol.answer_room, pol.close);
+        // The think-cap specification exercises the ordinary budget with loop recovery disabled.
+        let think = ThinkBudget::with_policy(req_budget, max_gen, pol.answer_room, pol.close)
+            .with_loop_tracker(ReasoningLoopMode::Off, max_gen);
         // As the scheduler builds it (`with_marks`): the grammar masks and rewrites with the served specials.
         let grammar = json_grammar::ToolCallGrammar::new(build_tool_catalog()).with_marks(sp.span_marks());
         Self {
