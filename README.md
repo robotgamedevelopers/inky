@@ -17,3 +17,5 @@ Performance on [sprint bench](https://github.com/robotgamedevelopers/sprint-benc
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude, [Eris](https://github.com/Eriskii/erisinky), [Chris Patil](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning), and [Youssof Altoukhi](https://github.com/youssofal/MTPLX).
 
 For more information, please ask your AI to [read the docs](docs/README.md).
+
+If you find this useful, please [support our work](https://patreon.com/masbandwidth).
