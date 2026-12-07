@@ -8,6 +8,16 @@ inky serves Inkling 2 Mini to many coding-agent tasks at once from one process o
 
 Measure Flash and Pro independently by correctly solved cards per wall-clock hour. Start Flash from the v3.0.4 preset on the frozen Fast 24. Compare guided decode with prompt lookup at the stock window, recording actual verifier dispatches and individual pass changes. Test any winning change on Easy 100. Set a separate matched Pro baseline before changing its context, effort, or feature defaults.
 
+## v3.0.6 candidates
+
+These experiments follow the v3.0.5 release decision. The score for a Flash change is verified solves per wall-clock hour on frozen cards. The AMD observations below come from [lbotinelly’s Inkling SoG experiments](https://lbotinelly.github.io/inkling-SoG-ROCm/docs/story.html).
+
+| Candidate | First experiment on Inky |
+| --- | --- |
+| Workload-aware speculation | Separate prompt lookup and neural drafting. Measure proposed and accepted tokens, verifier work, populated context and active lanes, including the final few cards. Test an opt-in choice of draft window or speculation policy against the same binary with a fixed policy. Keep target attention and the solver deadline fixed. The AMD draft-window sweep showed a crossover with context length. [Measurements](https://github.com/lbotinelly/inkling-SoG-ROCm/blob/1788e40b699f2179001b17b808d960594e09ab06/results/frontier_makdok_levers_win.json) |
+| Warm prefix reuse | Compare fresh and prewarmed runs on the same engine with identical prompt bytes and cache scope. Start with Inky’s existing retained checkpoints and the v3.0.5 cold-prefix experiment. Count real rows reused, include preparation or restore time where applicable, and identify the last card to finish. Report the costs of first use and repeated use separately. [Warm RAM and cold measurements](https://github.com/lbotinelly/inkling-SoG-ROCm/blob/1788e40b699f2179001b17b808d960594e09ab06/results/demo_vanilla_vs_kitted_character_v2_win.json) |
+| Quality screen for lossy changes | Compare token IDs, including special tokens, at identical input prefixes. Screen long generations for sustained repetition and compare alerts on known loops and successful cards. Use the screen before Fast 24. Native card grades determine promotion. The AMD ten-layer cache-drop trial sped up a short decode and passed retrieval before looping on longer output. [Incident report](https://github.com/lbotinelly/inkling-SoG-ROCm/blob/1788e40b699f2179001b17b808d960594e09ab06/docs/lessons-learned.md#ll-13-unselective-10-swa-kv-drop-fails-parity-and-triggers-prose-looping) |
+
 ## Release audit and pending pull requests
 
 The November 24, 2026 audit covers v0.2.2 at `be82ef3` and the six pull requests open at review. The tables track repairs against their intended branches. A check marks a verified baseline result or a landed fix. The source data records the observed behavior, evidence and outstanding qualification for each row.
