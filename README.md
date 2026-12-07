@@ -12,7 +12,7 @@ Performance on [sprint bench](https://github.com/robotgamedevelopers/sprint-benc
 
 | configuration | correct cards/hour | new prompt tokens/sec | output tokens/sec |
 | --- | ---: | ---: | ---: |
-| inky v3.0.6 | 248.4 | 765.3 | 222.2 |
+| inky v3.0.7 | 248.4 | 765.3 | 222.2 |
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude, [Eris](https://github.com/Eriskii/erisinky), [Chris Patil](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning), and [Youssof Altoukhi](https://github.com/youssofal/MTPLX).
 
