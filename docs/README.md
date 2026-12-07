@@ -4,7 +4,7 @@
 
 ## Sprint presets
 
-On main after v3.0.4, `inky serve`, `inky run` and `inky chat` select Flash by default. Flash uses hidden-state LoopCD at 0.3 with adaptive logit guidance and prompt lookup off. Flash uses a 196,608-token context, low effort and a ten-minute server response timeout. Pro currently uses the same context, max effort and a one-hour server response timeout. Select Pro with `--pro`. Each tier can be tuned independently. The [v3.0.5 results](releases/v3.0.5.md) describe the Flash features and the measured card rate.
+On main after v3.0.4, `inky serve`, `inky run` and `inky chat` select Flash by default. Flash uses hidden-state LoopCD at 0.3 with adaptive logit guidance and prompt lookup off. Flash uses a 196,608-token context, low effort and a ten-minute server response timeout. Pro currently uses the same context, max effort and a one-hour server response timeout. Select Pro with `--pro`. Each tier can be tuned independently. With v3.0.6, Flash disables shifted-span KV stitching. Use `inky serve --flash --kv-stitch` to enable it. Pro enables stitching by default. See the [Fast 24 results](releases/v3.0.6.md).
 
 Place overrides after a named preset. For example, `inky serve --pro -c 131072 --effort high` changes Pro's context and effort. `inky serve --flash --prompt-lookup` enables lookup alongside hidden-state LoopCD. Add `--lookup-min3 --packed-verify-head` to select the four-token packed verification experiment. Use `--no-prompt-lookup` to disable lookup and its dependent options. On main, `--no-preset` selects the underlying fast configuration. Explicit `--exact`, `--kv4`, `--kv-disk` and `--no-mpp` configurations keep their own behavior when no tier is named.
 

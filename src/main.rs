@@ -866,7 +866,7 @@ impl SprintTier {
             Self::Flash => (
                 &["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
                   "--loopcd", "0", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
-                &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
+                &["--no-kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
                   "--no-prompt-lookup",
                   "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"],
             ),
@@ -1539,7 +1539,8 @@ mod cli_tests {
             assert_eq!(server.effort, effort);
             assert_eq!(serve::validate_effort(&server.effort).unwrap(), numeric);
             assert_eq!((server.ctx, server.max_tokens, server.lanes, server.queue), (196608, 65536, 24, 128));
-            assert!(server.kv8 && server.kv_stitch && !server.kv4);
+            assert!(server.kv8 && !server.kv4);
+            assert_eq!(server.kv_stitch, flag == "--pro");
             assert_eq!(server.response_timeout, std::time::Duration::from_secs(secs));
             for cmd in ["chat", "run"] {
                 let (_, cli) = parse_cli_args(&[cmd.into(), flag.into(), "-p".into(), "--flash".into()]).unwrap();
@@ -1549,6 +1550,7 @@ mod cli_tests {
                 assert_eq!(cli.prompt, "--flash");
             }
         }
+        assert!(serve_args(&["--flash", "--kv-stitch"]).unwrap().kv_stitch);
         assert_eq!(serve_args(&["--pro", "--lanes", "6"]).unwrap().lanes, 6);
         assert!(serve_args(&["--flash", "--pro"]).is_err());
         assert!(serve_args(&["--flash", "--exact"]).is_err());
@@ -1576,7 +1578,7 @@ mod cli_tests {
         assert!(!parse_serve(&plain[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap().prompt_lookup);
         let serve = select(&["serve", "--lanes", "8", "--loopcd", "0"]);
         let opts = parse_serve(&serve[2..], 64, |_| Err(std::env::VarError::NotPresent)).unwrap();
-        assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup), (8, 0.0, false));
+        assert_eq!((opts.lanes, opts.loopcd_omega, opts.prompt_lookup, opts.kv_stitch), (8, 0.0, false, false));
     }
 
     #[test]
