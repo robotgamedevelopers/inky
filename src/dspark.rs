@@ -20,6 +20,7 @@ use std::fs::File;
 #[cfg(test)]
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 #[cfg(test)]
 const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -89,9 +90,22 @@ impl DraftProposal {
 pub struct DsparkDrafter {
     gguf: Gguf,
     shortlist: Option<MarkovShortlist>,
+    pub suffix_window: Option<Arc<SuffixWindow>>,
     meta: DsparkMeta,
     /// Optional Markov head bias vector (`[n_vocab]`, f32) loaded from `mtp.markov.fold_b` or `markov_w2.bias`.
     markov_bias: Option<Vec<f32>>,
+}
+
+/// Bound suffix searches to the newest tokens. The target keeps its full context.
+pub struct SuffixWindow {
+    pub tokens: usize,
+    pub clipped_search_inputs: AtomicU64,
+}
+
+impl SuffixWindow {
+    pub fn new(tokens: usize) -> Self {
+        Self { tokens, clipped_search_inputs: AtomicU64::new(0) }
+    }
 }
 
 /// A greedy proposal from the trained Markov head with the recurrent state and
@@ -217,7 +231,7 @@ impl DsparkDrafter {
                 block_size,
                 max_order,
             };
-            return Ok(Self { gguf: g, shortlist: None, meta, markov_bias: None });
+            return Ok(Self { gguf: g, shortlist: None, suffix_window: None, meta, markov_bias: None });
         }
 
         if has_inkserve {
@@ -298,7 +312,7 @@ impl DsparkDrafter {
             block_size: 8,
             max_order: 4,
         };
-        Ok(Self { gguf: g, shortlist: None, meta, markov_bias: Some(bias) })
+        Ok(Self { gguf: g, shortlist: None, suffix_window: None, meta, markov_bias: Some(bias) })
     }
 
     fn load_dflash_mainline(
@@ -361,7 +375,7 @@ impl DsparkDrafter {
             block_size,
             max_order: 4,
         };
-        Ok(Self { gguf: g, shortlist: None, meta, markov_bias })
+        Ok(Self { gguf: g, shortlist: None, suffix_window: None, meta, markov_bias })
     }
 
     pub fn enable_markov_shortlist(&mut self, n: usize) -> Result<(), String> {
@@ -434,9 +448,20 @@ impl DsparkDrafter {
         0.0
     }
 
+    fn suffix_history<'a>(&self, history: &'a [u32]) -> &'a [u32] {
+        if let Some(window) = &self.suffix_window {
+            if history.len() > window.tokens {
+                window.clipped_search_inputs.fetch_add(1, Ordering::Relaxed);
+                return &history[history.len() - window.tokens..];
+            }
+        }
+        history
+    }
+
     /// Fast zero-allocation check returning `true` iff `history` has at least one suffix match
     /// (`1..=max_order`) whose immediate continuation token is in-vocab and not `ban_tok`.
     pub fn has_suffix_hit(&self, history: &[u32], ban_tok: Option<u32>) -> bool {
+        let history = self.suffix_history(history);
         let nv = self.meta.n_vocab;
         let max_n = self.meta.max_order.min(history.len().saturating_sub(1));
         for order in (1..=max_n).rev() {
@@ -475,6 +500,7 @@ impl DsparkDrafter {
         if k == 0 || history.len() < 2 {
             return DraftProposal::empty();
         }
+        let history = self.suffix_history(history);
         let nv = self.meta.n_vocab;
         if !need_logits {
             let max_n = self.meta.max_order.min(history.len().saturating_sub(1));
@@ -507,7 +533,7 @@ impl DsparkDrafter {
         let mut tokens = Vec::with_capacity(k);
         let mut logits = Vec::new();
         for _step in 0..k {
-            let scores = self.collect_suffix_boosts(&rolled, ban_tok);
+            let scores = self.collect_suffix_boosts(self.suffix_history(&rolled), ban_tok);
             if scores.is_empty() {
                 break;
             }
@@ -816,6 +842,37 @@ mod tests {
         assert_eq!(b.tokens.len(), 4);
         assert!(!b.tokens.contains(&a.tokens[0]));
         assert!(!model.can_propose(&[(model.meta().n_vocab - 1) as u32], None, true));
+    }
+
+    #[test]
+    fn dspark_suffix_window_bounds_eligibility_greedy_and_stochastic_drafts() {
+        let path = std::env::temp_dir().join(format!("inky-suffix-window-{}.gguf", std::process::id()));
+        write_suffix_dspark_gguf(&path, 64, 32, 4).unwrap();
+        let mut drafter = DsparkDrafter::load(&path, 64, 32, 1).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let remote = [1, 2, 3, 4, 5, 6, 1];
+        assert!(drafter.can_propose(&remote, None, true));
+        let window = Arc::new(SuffixWindow::new(4));
+        drafter.suffix_window = Some(window.clone());
+        let mut sampler = Sampler::draft(0.0, 0, 1.0, 0.0, 1);
+        for dense in [false, true] {
+            assert!(!drafter.can_propose(&remote, None, !dense));
+            assert!(drafter.propose(&remote, 2, dense, None, &mut sampler).tokens.is_empty());
+            // The interval includes both the prior matching token and its continuation.
+            let near = [6, 5, 4, 3, 2, 1, 3];
+            assert!(drafter.can_propose(&near, None, !dense));
+            assert_eq!(drafter.propose(&near, 1, dense, None, &mut sampler).tokens, vec![2]);
+            assert!(!drafter.can_propose(&near, Some(2), !dense));
+        }
+        // At the first row 1 predicts 2. On the next row the old [2, 7]
+        // pair fell outside the six-token window, leaving only [2, 9].
+        let chain = [2, 7, 1, 2, 9, 1];
+        drafter.suffix_window = Some(Arc::new(SuffixWindow::new(6)));
+        let rolled = drafter.propose(&chain, 2, true, None, &mut sampler);
+        assert_eq!(rolled.tokens, vec![2, 9]);
+        assert_eq!(rolled.logits[64 + 7], DRAFT_FLOOR_LOGIT);
+        assert!(rolled.logits[64 + 9] > DRAFT_FLOOR_LOGIT);
+        assert!(window.clipped_search_inputs.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

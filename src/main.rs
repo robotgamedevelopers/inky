@@ -146,6 +146,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
                     report 0 cached prompt tokens in API usage fields while keeping server cache reuse
   --exact           lossless and fully deterministic inference (omit for default fast mode)
   --no-mpp          disable Metal 4 MPP tensor kernels and use Metal 3 simdgroup kernels
+  --dspark-suffix-window N  limit DSpark suffix draft history to the newest N tokens (N >= 2; default unlimited)
   --dspark-markov-shortlist N
                     greedy Markov-only proposal over 2..256 trained-prior tokens (requires a neural --dspark GGUF)
   --dspark PATH     opt-in DSpark drafter GGUF for speculative decoding (default: off)
@@ -913,6 +914,7 @@ fn parse_serve(
         kv4: true,
         no_mpp: false,
         dspark: None,
+        dspark_suffix_window: None,
         dspark_markov_shortlist: None,
         draft_k: scheduler::DEFAULT_DRAFT_K,
         prompt_lookup: false,
@@ -1005,6 +1007,11 @@ fn parse_serve(
             "--kv4" => explicit_kv4 = true,
             "--no-mpp" => o.no_mpp = true,
             "--dspark" => o.dspark = Some(std::path::PathBuf::from(value()?)),
+            "--dspark-suffix-window" => {
+                let n = parse_usize(flag, value()?)?;
+                if n < 2 { return Err("--dspark-suffix-window requires at least 2 tokens".into()); }
+                o.dspark_suffix_window = Some(n);
+            }
             "--dspark-markov-shortlist" => {
                 let n = parse_usize(flag, value()?)?;
                 if !(2..=256).contains(&n) {
@@ -1115,6 +1122,9 @@ fn parse_serve(
     }
     if sparse_min_ctx_set && o.sparse_topk.is_none() {
         return Err("--sparse-min-ctx requires --sparse-topk".into());
+    }
+    if o.dspark_suffix_window.is_some() && o.dspark.is_none() {
+        return Err("--dspark-suffix-window requires --dspark".into());
     }
     if o.dspark_markov_shortlist.is_some() && o.dspark.is_none() {
         return Err("--dspark-markov-shortlist requires --dspark".into());
@@ -1588,6 +1598,14 @@ mod cli_tests {
         assert!(lookup.prompt_lookup && !lookup.lookup_min3 && !lookup.packed_verify_head);
         let pro_lookup = serve_args(&["--pro", "--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
         assert!(pro_lookup.prompt_lookup && pro_lookup.lookup_min3 && pro_lookup.packed_verify_head);
+    }
+
+    #[test]
+    fn dspark_suffix_window_requires_drafter_and_two_tokens() {
+        assert!(serve_args(&["--dspark-suffix-window", "4096"]).is_err());
+        assert!(serve_args(&["--dspark", "mtp.gguf", "--dspark-suffix-window", "1"]).is_err());
+        assert_eq!(serve_args(&["--dspark", "mtp.gguf"]).unwrap().dspark_suffix_window, None);
+        assert_eq!(serve_args(&["--dspark-suffix-window", "4096", "--dspark", "x"]).unwrap().dspark_suffix_window, Some(4096));
     }
 
     fn serve_args(args: &[&str]) -> Result<serve::ServeOpts, String> {

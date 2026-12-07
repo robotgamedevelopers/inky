@@ -124,6 +124,7 @@ pub struct ServeOpts {
     pub no_mpp: bool,
     /// opt-in DSpark drafter GGUF path (`--dspark`; `None` keeps standard 1-token decode)
     pub dspark: Option<std::path::PathBuf>,
+    pub dspark_suffix_window: Option<usize>,
     pub dspark_markov_shortlist: Option<usize>,
     /// draft tokens per speculative verify step (`--draft-k`, default 3): `1..=4`, or `1..=8` with
     /// prompt lookup on (`INK_PROMPT_LOOKUP=1`; off by default) and no `--dspark`
@@ -484,6 +485,7 @@ struct DsparkTelemetry {
     ineligible_fallbacks: AtomicU64,
     /// Per-batch fallback count when `ensure_span_blocks_tracking` hits Layer 3 block-pool pressure.
     alloc_fallbacks: AtomicU64,
+    suffix_window: Option<Arc<crate::dspark::SuffixWindow>>,
     shortlist_size: AtomicUsize,
     shortlist_proposed: AtomicU64,
     shortlist_accepted: AtomicU64,
@@ -7973,6 +7975,10 @@ fn health_response_with_auth(cx: &Ctx, now: Instant, authed_operator: bool) -> (
         let tokens_per_step = if steps > 0 { emitted as f64 / steps as f64 } else { 0.0 };
         let accept_rate = if proposed > 0 { accepted as f64 / proposed as f64 } else { 0.0 };
         obj.insert("dspark_enabled".into(), json!(true));
+        if let Some(window) = &ds.suffix_window {
+            obj.insert("dspark_suffix_window".into(), json!(window.tokens));
+            obj.insert("dspark_suffix_window_clipped_search_inputs".into(), json!(window.clipped_search_inputs.load(Ordering::Relaxed)));
+        }
         obj.insert("dspark_markov_shortlist".into(), json!(ds.shortlist_size.load(Ordering::Relaxed)));
         obj.insert("dspark_markov_proposed".into(), json!(ds.shortlist_proposed.load(Ordering::Relaxed)));
         obj.insert("dspark_markov_accepted".into(), json!(ds.shortlist_accepted.load(Ordering::Relaxed)));
@@ -11299,6 +11305,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
     let dspark_rt = if let Some(dspark_path) = &o.dspark {
         match crate::dspark::DsparkDrafter::load(dspark_path, eng.n_vocab, crate::engine::E, tk.eos)
             .and_then(|mut drafter| {
+                drafter.suffix_window = o.dspark_suffix_window.map(|n| Arc::new(crate::dspark::SuffixWindow::new(n)));
                 if let Some(n) = o.dspark_markov_shortlist {
                     drafter.enable_markov_shortlist(n)?;
                     eprintln!("[serve] greedy Markov shortlist enabled ({n} candidates)");
@@ -11316,7 +11323,7 @@ pub fn serve_with_mode<G>(o: ServeOpts, enter_mode: impl FnOnce() -> G) {
                     eng.verify_row_capacity()
                 );
                 let pl = o.prompt_lookup.then(|| Arc::new(PromptLookupTelemetry::new(lookup_order)));
-                let telemetry = Arc::new(DsparkTelemetry::with_prompt_lookup(o.draft_k, pl.clone()));
+                let telemetry = Arc::new(DsparkTelemetry { suffix_window: drafter.suffix_window.clone(), ..DsparkTelemetry::with_prompt_lookup(o.draft_k, pl.clone()) });
                 telemetry.shortlist_size.store(o.dspark_markov_shortlist.unwrap_or(0), Ordering::Relaxed);
                 Some(DsparkRuntime {
                     drafter: Some(drafter),
@@ -20851,6 +20858,7 @@ mod tests {
             kv4: false,
             no_mpp: false,
             dspark: None,
+            dspark_suffix_window: None,
             dspark_markov_shortlist: None,
             draft_k: crate::scheduler::DEFAULT_DRAFT_K,
             prompt_lookup: false,
