@@ -1,5 +1,7 @@
 # Lanes: design
 
+**Reading the design at v3.0.7.** The layer-by-layer narrative below records the original design and its dated milestones. For the shipped request path, cache and scheduler source, and the distinction between bare-server and fleet settings, start with the [maintainer guide](../AGENTS.md). The [soak report](SOAK-QUALIFICATION.md) gives the host, duration and fault cases actually exercised.
+
 Status (2026-11-25): Layers 1–7 are built and running in CI — the multi-lane Metal engine (Layers 1–2), paged 64-token K/V block pools, prefix tree and start-point restore (Layer 3), starvation-bounded scheduler, admission guard and SSD spill tier (Layer 4), stateless OpenAI Chat Completions + Anthropic Messages HTTP server (Layer 5), recorded card traffic replay sweep (Layer 6), and private-network fleet wiring (Layer 7); Layer 8 multi-day live soak continues under production load. The work is tracked layer by layer in [ROADMAP.md](ROADMAP.md).
 
 One process on one Apple M5 Mac serves Inkling 2 Mini to many low-priority coding-agent tasks (cards) at once. It starts from inkling, Eris's engine ([github.com/Eriskii/erisinky](https://github.com/Eriskii/erisinky), GPL-3.0-or-later). This repository is the fork: `main` builds and serves the multi-lane engine (`inky serve`), while the historical branch `tracer-serve` held the initial one-lane endpoint the tracer card ran on. The aim is the most cards landed per hour, not the fastest single card.

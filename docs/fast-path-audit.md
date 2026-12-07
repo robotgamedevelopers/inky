@@ -4,7 +4,7 @@ Every place where one setting, mode, model property or environment variable swit
 against the code on `sprint-bench/fast` at `db68d85` (2026-12-03), not against PR descriptions. Line numbers are
 for that commit.
 
-`inky serve` defaults: non-exact, **KV4** cache (`src/main.rs:895-905`: no `--kv8` and no `--exact` means
+At this audited revision, `inky serve` used the settings below. For the final KV8 preset, see [AGENTS.md](../AGENTS.md). Historical defaults: non-exact, **KV4** cache (`src/main.rs:895-905`: no `--kv8` and no `--exact` means
 `kv4 = true`), `--sparse-topk 128` from 64K tokens (`src/main.rs:53`, `src/engine.rs:263`), `--kv-stitch` on,
 Metal 4 tensor (MPP) kernels on M5.
 

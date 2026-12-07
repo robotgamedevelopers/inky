@@ -4,7 +4,7 @@
 
 ## 1. Service Wrapper (`scripts/inky-fleet-serve.sh`)
 
-[`scripts/inky-fleet-serve.sh`](../scripts/inky-fleet-serve.sh) launches `inky serve` bound to `INKY_BIND` (default `127.0.0.1:8096`, or any private-network `IP:PORT` supplied by the operator) with `--key-env INKY_SERVE_KEY`, `--kv8` (`INKY_KV8=1` default; set `INKY_KV8=0` for exact FP16 KV), `--lanes 64` (the M5 Max profile default, configurable with `INKY_LANES`), `-c 16384`, `-n 8192`, `--queue 128`, `--effort low`, and opt-in `--record-dir` (`INKY_RECORD_CARDS=1`):
+The [wrapper](../scripts/inky-fleet-serve.sh) defaults to loopback port 8096, 64 requested lanes, queue 128, low effort and 16384 reply tokens. It requires a nonempty key in `INKY_SERVE_KEY` (or the variable named by `INKY_KEY_ENV`). It requests a context of 131072 on hosts with at least 32 GiB, otherwise 32768. Its default KV4 configuration enables sparse retrieval above the configured threshold and shifted-span stitching. Set `INKY_EXACT=1` for deterministic FP16 KV. Set `INKY_RECORD_CARDS=1` to capture turns. These settings reproduce the fleet service. For the final 24-lane KV8 Flash configuration, launch the binary directly as in the [maintainer guide](../AGENTS.md).
 
 ```sh
 INKY_BIND=<inky-host>:8096 INKY_SERVE_KEY="$YOUR_SECRET" \

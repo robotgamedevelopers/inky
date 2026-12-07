@@ -1,5 +1,7 @@
 # Shared-prefix attention
 
+For a later workload with very different overlap, the [Fast 24 census](https://github.com/robotgamedevelopers/inky/blob/1c8583557b541d2b651a322aef17e8be21e31e3a/docs/research/v3.0.6-warm-prefix.md) found only 133 shared first-turn tokens. Measure rendered tokens in the intended cache namespace before estimating savings.
+
 Several decoding lanes can have the same opening prompt. Store each sealed 64-token prefix block once. When two or more query rows need the same physical K/V tile in a decode step, stage the tile once for that group and use it for every row. Each row still computes its own attention scores and output. The first cut uses resident fp16 blocks. Storage can land on layer 3 independently. The shared-read kernel depends on the cache-fixed split arithmetic described below.
 
 ## How much is shared?

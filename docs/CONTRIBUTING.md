@@ -1,13 +1,13 @@
 # Contributing Without an M5 Mac
 
-`inky`'s inference kernels require macOS with Metal 4 and Apple M5 neural accelerators for live model execution, but all parsers, tokenizers, HTTP protocol translation, paged-KV block bookkeeping, lane scheduling, formal TLA+ specifications, and Go test harnesses can be built and verified on non-M5 hardware.
+Inky v3.0.7 is in maintenance. Start with the [source map and release defaults](../AGENTS.md). Use a Mac for the main Rust crate, which links Apple frameworks. The portable Go harnesses, standalone parser fuzz target and Rust-to-TLA+ trace checks can also run on Linux. Live inference requires Metal and model weights. M5-specific kernel gates and the published throughput comparisons require an M5.
 
 ## What Runs Everywhere vs What Needs an M5
 
 | Machine | Supported Validation |
 |---|---|
 | **Any Apple Silicon or Intel Mac (no M5 needed)** | Full `cargo build --locked`, `cargo test --locked --bins --tests` (CPU unit tests, HTTP framing/auth/deadline tests, 10,000-mutation GGUF/tokenizer fuzz suite), `cargo publish --locked --dry-run`, all Go `-race` suites, and all TLA+ model & trace-mutation checks. Metal shaders compile at runtime (`newLibraryWithSource`), so compiling and running unit tests requires no M5 GPU or model weights. |
-| **Linux (`x86_64` or `aarch64`)** | Workflow/release gate tests (`tests/test_release_ci.py`), all 6 Go `-race` suites (`soak_client`, `tools/load`, `tools/inkconvert`, `tests/fleetcheck` with `bubblewrap`, `tests/servecheck`, `tools/replay`), TLA+ model & trace checks (`scripts/check-tla-tiers.sh`, `scripts/check-tla.sh`), and `cargo-fuzz` against `fuzz/fuzz_targets/gguf_load.rs` (GGUF + BPE tokenizer parser without Metal). |
+| **Linux (`x86_64` or `aarch64`)** | Workflow/release gate tests (`tests/test_release_ci.py`), Go `-race` suites (`soak_client`, `tools/load`, `tools/inkconvert`, `tests/fleetcheck` with `bubblewrap`, `tests/servecheck`, `tools/replay`), TLA+ model & trace checks (`scripts/check-tla-tiers.sh`, `scripts/check-tla.sh`), and `cargo-fuzz` against `fuzz/fuzz_targets/gguf_load.rs` (GGUF + BPE tokenizer parser without Metal). |
 | **Apple M5 Mac (self-hosted nightly CI: `release-cpu`, `unit-extras`, `tla-layout-nightly`, `m5-full`)** | Live GPU logit agreement against `llama.cpp` (`tests/ci.sh`), GPU negative-control sabotage gates (`INK_*_SABOTAGE=1`), long poisoned-pool & SSD-spill gates (`tests/nightly.sh`), golden logit hashes (`tests/golden.sh`), and live `inky serve` HTTP/SSE probes (`tests/serve.sh`, `tests/serve-negative.sh`). |
 
 ## 1. macOS (Without an M5 GPU or Model File)
