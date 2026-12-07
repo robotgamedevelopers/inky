@@ -10,9 +10,9 @@ Not intended for interactive use. Instead, use it as part of a work system like 
 
 Performance on [sprint bench](https://github.com/robotgamedevelopers/sprint-bench) flash tier on a MacBook Pro M5 Max 128GB, 24 lanes wide:
 
-| configuration | correct cards/hour (Fast24) | new prompt tokens/sec | output tokens/sec |
+| configuration | correct cards/hour | new prompt tokens/sec | output tokens/sec |
 | --- | ---: | ---: | ---: |
-| inky v3.0.6 | [248.4](docs/releases/v3.0.6.md#fast-24-on-m5-max) | 765.3 | 222.2 |
+| inky v3.0.6 | 248.4 | 765.3 | 222.2 |
 
 Built by Glenn Fiedler ([yojimbo](https://github.com/mas-bandwidth/yojimbo), [netcode](https://github.com/mas-bandwidth/netcode)), Rowan Claude, [Eris](https://github.com/Eriskii/erisinky), [Chris Patil](https://github.com/chrispatil/inkling-2-mini-metal-kernel-tuning), and [Youssof Altoukhi](https://github.com/youssofal/MTPLX).
 
