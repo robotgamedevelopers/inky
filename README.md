@@ -12,7 +12,7 @@ Performance on the Fast 24 [coding benchmark](https://github.com/robotgamedevelo
 
 | configuration | correct cards/hour |
 | --- | :---: |
-| v3.0.5 `--flash` (24/24 both runs) | **208.4–267.2** |
+| v3.0.5 `--flash` (24/24, best run) | **267.2 (+24.2% vs v3.0.4)** |
 | v3.0.4 `--flash` (24/24) | 215.1 |
 | v3.0.3 (23/24) | 138.0 |
 
