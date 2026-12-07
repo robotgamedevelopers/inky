@@ -87,7 +87,7 @@ options:
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128; 0 skips generation)
   -c, --ctx N       context length (chat/run default 131072 on >=32 GiB Macs or 32768 on <32 GiB; check/bench default 16384; max 2097152)
-  --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
+  --flash | --no-preset         Sprint preset (default Flash; see docs/README.md)
   --effort E        reasoning effort: low|medium|high|max|<0..0.99> (chat/run default low)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy, fully GPU-pipelined)
@@ -127,7 +127,7 @@ const SERVE_USAGE: &str = "usage: inky serve [options]
   --prefill-share S share of step time for prompt prefill while replies are decoding, in [0, 1];
                     each step counts its measured time capped at 4 s, so steps over 4 s skew the
                     wall-time split (default 0.6; 0 = prefill only after 16 bypassed steps)
-  --flash | --pro | --no-preset   Sprint preset (default Flash; see docs/README.md)
+  --flash | --no-preset         Sprint preset (default Flash; see docs/README.md)
   --effort E        default reasoning effort (default low)
   --reasoning-loop MODE   off (default), observe, or close an exactly repeating thinking message
   --thinking-budget N
@@ -851,38 +851,17 @@ fn read_header_key(
 
 /// A Sprint preset expands at its position on the command line. Route its switches
 /// through the ordinary parser so validation and feature conflicts stay identical.
-#[derive(Clone, Copy, PartialEq)]
-enum SprintTier {
-    Flash,
-    Pro,
-}
-
-impl SprintTier {
-    fn expand(self, previous: &mut Option<Self>, args: &mut Vec<&str>, serve: bool) -> Result<(), String> {
-        if previous.replace(self).is_some_and(|tier| tier != self) {
-            return Err("choose one Sprint tier: --flash or --pro".into());
-        }
-        let (common, server): (&[&str], &[&str]) = match self {
-            Self::Flash => (
-                &["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
-                  "--loopcd", "0", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"],
-                &["--no-kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
-                  "--no-prompt-lookup",
-                  "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"],
-            ),
-            Self::Pro => (
-                &["--kv8", "-c", "196608", "-n", "65536", "--effort", "max"],
-                &["--kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "3600"],
-            ),
-        };
-        if serve {
-            args.extend(server.iter().rev().copied());
-        } else {
-            args.push("--greedy");
-        }
-        args.extend(common.iter().rev().copied());
-        Ok(())
+fn expand_flash_preset(args: &mut Vec<&str>, serve: bool) {
+    let common = ["--kv8", "-c", "196608", "-n", "65536", "--effort", "low",
+        "--loopcd", "0", "--loopcd-raw-top2", "--loopcd-hidden", "0.3", "--q8-four-outputs"];
+    if serve {
+        let server = ["--no-kv-stitch", "--lanes", "24", "--queue", "128", "--response-timeout", "600",
+            "--no-prompt-lookup", "--draft-k", "4", "--mixed-short-prefill-first", "--mixed-loopcd-prefill"];
+        args.extend(server.iter().rev().copied());
+    } else {
+        args.push("--greedy");
     }
+    args.extend(common.iter().rev().copied());
 }
 
 fn parse_serve(
@@ -962,7 +941,6 @@ fn parse_serve(
     let mut sparse_anchors_set = false;
     let mut sparse_min_ctx_set = false;
     let mut explicit_kv_stitch: Option<bool> = None;
-    let mut tier = None;
     let mut args: Vec<_> = args.iter().rev().map(String::as_str).collect();
     while let Some(flag) = args.pop() {
         let mut value = || {
@@ -974,8 +952,7 @@ fn parse_serve(
         };
         match flag {
             "--no-preset" => (),
-            "--flash" => SprintTier::Flash.expand(&mut tier, &mut args, true)?,
-            "--pro" => SprintTier::Pro.expand(&mut tier, &mut args, true)?,
+            "--flash" => expand_flash_preset(&mut args, true),
             "-m" | "--model" => o.model = value()?.into(),
             "-c" | "--ctx" => o.ctx = parse_context(flag, value()?)?,
             "--bind" => bind = value()?,
@@ -1533,26 +1510,27 @@ mod cli_tests {
     }
 
     #[test]
-    fn sprint_tier_presets() {
-        for (flag, effort, numeric, secs) in [("--flash", "low", "0", 600), ("--pro", "max", "0.99", 3600)] {
-            let server = serve_args(&[flag]).unwrap();
-            assert_eq!(server.effort, effort);
-            assert_eq!(serve::validate_effort(&server.effort).unwrap(), numeric);
-            assert_eq!((server.ctx, server.max_tokens, server.lanes, server.queue), (196608, 65536, 24, 128));
-            assert!(server.kv8 && !server.kv4);
-            assert_eq!(server.kv_stitch, flag == "--pro");
-            assert_eq!(server.response_timeout, std::time::Duration::from_secs(secs));
-            for cmd in ["chat", "run"] {
-                let (_, cli) = parse_cli_args(&[cmd.into(), flag.into(), "-p".into(), "--flash".into()]).unwrap();
-                assert!(cli.kv8 && !cli.kv4 && cli.n_set);
-                assert_eq!((cli.ctx, cli.n, cli.temp), (196608, 65536, 0.0));
-                assert_eq!(cli.effort, effort);
-                assert_eq!(cli.prompt, "--flash");
-            }
+    fn default_preset_and_removed_pro_flag() {
+        let server = serve_args(&["--flash"]).unwrap();
+        assert_eq!(server.effort, "low");
+        assert_eq!(serve::validate_effort(&server.effort).unwrap(), "0");
+        assert_eq!((server.ctx, server.max_tokens, server.lanes, server.queue), (196608, 65536, 24, 128));
+        assert!(server.kv8 && !server.kv4);
+        assert!(!server.kv_stitch);
+        assert_eq!(server.response_timeout, std::time::Duration::from_secs(600));
+        for cmd in ["chat", "run"] {
+            let (_, cli) = parse_cli_args(&[cmd.into(), "--flash".into(), "-p".into(), "--flash".into()]).unwrap();
+            assert!(cli.kv8 && !cli.kv4 && cli.n_set);
+            assert_eq!((cli.ctx, cli.n, cli.temp), (196608, 65536, 0.0));
+            assert_eq!(cli.effort, "low");
+            assert_eq!(cli.prompt, "--flash");
         }
         assert!(serve_args(&["--flash", "--kv-stitch"]).unwrap().kv_stitch);
-        assert_eq!(serve_args(&["--pro", "--lanes", "6"]).unwrap().lanes, 6);
-        assert!(serve_args(&["--flash", "--pro"]).is_err());
+        assert_eq!(serve_args(&["--flash", "--lanes", "6"]).unwrap().lanes, 6);
+        assert!(serve_args(&["--pro"]).is_err());
+        for command in ["run", "chat"] {
+            assert!(parse_cli_args(&[command.into(), "--pro".into()]).is_err());
+        }
         assert!(serve_args(&["--flash", "--exact"]).is_err());
     }
 
@@ -1565,7 +1543,7 @@ mod cli_tests {
         };
         for cmd in ["serve", "chat", "run"] {
             assert_eq!(select(&[cmd]), ["inky", cmd, "--flash"]);
-            for explicit in ["--pro", "--flash", "--exact", "--no-preset", "--kv4", "--no-mpp", "--help"] {
+            for explicit in ["--flash", "--exact", "--no-preset", "--kv4", "--no-mpp", "--help"] {
                 assert_eq!(select(&[cmd, explicit]), ["inky", cmd, explicit]);
             }
         }
@@ -1584,12 +1562,10 @@ mod cli_tests {
     #[test]
     fn reasoning_loop_modes_remain_explicit() {
         use serve::ReasoningLoopMode::*;
-        for tier in ["--flash", "--pro"] {
-            assert_eq!(serve_args(&[tier]).unwrap().reasoning_loop, Off);
-            for (value, expected) in [("off", Off), ("observe", Observe), ("close", Close)] {
-                assert_eq!(serve_args(&[tier, "--reasoning-loop", value]).unwrap().reasoning_loop, expected);
-                assert_eq!(serve_args(&["--reasoning-loop", value, tier]).unwrap().reasoning_loop, expected);
-            }
+        assert_eq!(serve_args(&["--flash"]).unwrap().reasoning_loop, Off);
+        for (value, expected) in [("off", Off), ("observe", Observe), ("close", Close)] {
+            assert_eq!(serve_args(&["--flash", "--reasoning-loop", value]).unwrap().reasoning_loop, expected);
+            assert_eq!(serve_args(&["--reasoning-loop", value, "--flash"]).unwrap().reasoning_loop, expected);
         }
         assert!(serve_args(&["--reasoning-loop"]).is_err());
         assert!(serve_args(&["--reasoning-loop", "restart"]).is_err());
@@ -1597,19 +1573,16 @@ mod cli_tests {
 
     #[test]
     fn greedy_shortlist_is_opt_in_and_overrideable() {
-        for tier in ["--flash", "--pro"] {
-            assert!(!serve_args(&[tier]).unwrap().loopcd_experiment.greedy_shortlist);
-            assert!(serve_args(&[tier, "--loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
-            assert!(serve_args(&["--loopcd-greedy-shortlist", tier]).unwrap().loopcd_experiment.greedy_shortlist);
-            assert!(!serve_args(&[tier, "--loopcd-greedy-shortlist", "--no-loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
-        }
+        assert!(!serve_args(&["--flash"]).unwrap().loopcd_experiment.greedy_shortlist);
+        assert!(serve_args(&["--flash", "--loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
+        assert!(serve_args(&["--loopcd-greedy-shortlist", "--flash"]).unwrap().loopcd_experiment.greedy_shortlist);
+        assert!(!serve_args(&["--flash", "--loopcd-greedy-shortlist", "--no-loopcd-greedy-shortlist"]).unwrap().loopcd_experiment.greedy_shortlist);
     }
 
     #[test]
-    fn cold_prefix_modes_are_explicit_and_default_off_for_both_presets() {
+    fn cold_prefix_modes_are_explicit_and_default_off() {
         use serve::ColdPrefixMode::{Off, On, Shadow};
         assert_eq!(serve_args(&["--flash"]).unwrap().cold_prefix, Off);
-        assert_eq!(serve_args(&["--pro"]).unwrap().cold_prefix, Off);
         assert_eq!(serve_args(&["--cold-prefix", "on"]).unwrap().cold_prefix, On);
         assert_eq!(serve_args(&["--cold-prefix", "shadow"]).unwrap().cold_prefix, Shadow);
         assert!(serve_args(&["--cold-prefix", "yes"]).is_err());
@@ -1624,11 +1597,6 @@ mod cli_tests {
         assert!(!flash.prompt_lookup && !flash.lookup_min3 && !flash.packed_verify_head);
         assert_eq!(flash.draft_k, 4);
         assert!(flash.mixed_experiments.short_prefill_first && flash.mixed_experiments.loopcd_prefill);
-
-        let pro = serve_args(&["--pro"]).unwrap();
-        assert_eq!((pro.loopcd_omega, pro.loopcd_experiment.hidden), (0.0, 0.0));
-        assert!(!pro.prompt_lookup && !pro.packed_verify_head && pro.q8_four_outputs.is_none());
-        assert!(!pro.mixed_experiments.short_prefill_first && !pro.mixed_experiments.loopcd_prefill);
 
         let mut custom = serve_args(&["--flash", "-c", "131072", "--effort", "medium", "--loopcd", "0",
             "--loopcd-hidden", "0", "--no-loopcd-raw-top2", "--no-q8-four-outputs", "--no-prompt-lookup",
@@ -1645,8 +1613,8 @@ mod cli_tests {
         assert!(!custom.mixed_experiments.short_prefill_first && !custom.mixed_experiments.loopcd_prefill);
         let lookup = serve_args(&["--flash", "--prompt-lookup", "--no-lookup-min3", "--no-packed-verify-head"]).unwrap();
         assert!(lookup.prompt_lookup && !lookup.lookup_min3 && !lookup.packed_verify_head);
-        let pro_lookup = serve_args(&["--pro", "--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
-        assert!(pro_lookup.prompt_lookup && pro_lookup.lookup_min3 && pro_lookup.packed_verify_head);
+        let plain_lookup = serve_args(&["--prompt-lookup", "--lookup-min3", "--packed-verify-head"]).unwrap();
+        assert!(plain_lookup.prompt_lookup && plain_lookup.lookup_min3 && plain_lookup.packed_verify_head);
     }
 
     #[test]
@@ -1661,7 +1629,6 @@ mod cli_tests {
         assert!(parse(&["--flash", "--prompt-lookup", "--guided-lookup"]).unwrap());
         assert!(!parse(&["--flash", "--guided-lookup", "--no-guided-lookup"]).unwrap());
         assert!(!parse(&["--flash", "--guided-lookup", "--no-prompt-lookup"]).unwrap());
-        assert!(parse(&["--pro", "--guided-lookup"]).is_err());
         assert!(parse(&["--flash", "--dspark", "draft.gguf", "--guided-lookup"]).is_err());
     }
 
@@ -3163,7 +3130,6 @@ struct Opts {
 }
 
 fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
-    let mut tier = None;
     let mut args: Vec<_> = raw_args.iter().rev().map(String::as_str).collect();
     let raw_cmd = args.pop().unwrap_or("help");
     if !is_known_cli_command(raw_cmd) {
@@ -3214,8 +3180,7 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(String, Opts), String> {
         let mut v = || args.pop().ok_or_else(|| format!("missing value for {a}"));
         match a {
             "--no-preset" if user_facing => (),
-            "--flash" if user_facing => SprintTier::Flash.expand(&mut tier, &mut args, false)?,
-            "--pro" if user_facing => SprintTier::Pro.expand(&mut tier, &mut args, false)?,
+            "--flash" if user_facing => expand_flash_preset(&mut args, false),
             "-m" | "--model" => o.model = v()?.into(),
             "-p" | "--prompt" => o.prompt = v()?.into(),
             "-f" | "--file" => {
@@ -9870,7 +9835,7 @@ fn select_default_sprint_tier(raw: &mut Vec<String>) {
     let mut flags = raw[2..].iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
-            "--flash" | "--pro" | "--no-preset" | "--exact" | "--kv4" | "--kv-disk" | "--no-mpp" | "--help" | "-h" => return,
+            "--flash" | "--no-preset" | "--exact" | "--kv4" | "--kv-disk" | "--no-mpp" | "--help" | "-h" => return,
             "-m" | "--model" | "-p" | "--prompt" | "-f" | "--file" | "--system" | "--ref" if command != "serve" => {
                 flags.next();
             }
