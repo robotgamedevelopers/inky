@@ -1,6 +1,6 @@
 # Reasoning loop experiment
 
-`inky serve --reasoning-loop observe` records the first sustained exact repetition in a generated thinking message. `--reasoning-loop close` enables the same detector and can end the thinking message early. The default is `off`, including with the Flash and Pro presets.
+`inky serve --reasoning-loop observe` records the first sustained exact repetition in a generated thinking message. `--reasoning-loop close` enables the same detector and can end the thinking message early. The default is `off`.
 
 A match requires at least 256 consecutive tokens following one exact period of 1 to 512 tokens, with at least four copies of the period. Each thinking message starts a fresh history. Prompt tokens, tool calls and answers are outside the detector. The enabled detector uses about 3 KiB per lane and compares at most 512 earlier token IDs per reasoning token until the first alarm.
 

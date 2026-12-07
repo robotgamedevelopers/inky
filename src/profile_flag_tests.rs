@@ -20,12 +20,12 @@ const FEATURES: &[Feature] = &[
     Feature { args: &["--mixed-loopcd-prefill"], active: |o| o.mixed_experiments.loopcd_prefill },
 ];
 
-fn check(features: &[Feature], tier: &str, preset_first: bool) {
+fn check(features: &[Feature], preset_first: bool) {
     let mut words: Vec<_> = features.iter().flat_map(|f| f.args.iter().copied()).collect();
     if preset_first {
-        words.insert(0, tier);
+        words.insert(0, "--flash");
     } else {
-        words.push(tier);
+        words.push("--flash");
     }
     let args: Vec<_> = words.iter().map(|s| (*s).to_owned()).collect();
     let result = parse_serve(&args, 64, |_| Err(std::env::VarError::NotPresent)).and_then(|mut o| {
@@ -33,30 +33,28 @@ fn check(features: &[Feature], tier: &str, preset_first: bool) {
         Ok(o)
     });
     let opts = result.unwrap_or_else(|e| panic!("{words:?}: {e}"));
-    assert_eq!(serve::validate_effort(&opts.effort).unwrap(), if tier == "--flash" { "0" } else { "0.99" });
+    assert_eq!(serve::validate_effort(&opts.effort).unwrap(), "0");
     for f in FEATURES {
         let flash_disables = matches!(f.args[0], "--loopcd" | "--prompt-lookup");
-        let preset_default = tier == "--flash" && !flash_disables && f.args[0] != "--dspark";
+        let preset_default = !flash_disables && f.args[0] != "--dspark";
         let explicit = features.iter().any(|s| s.args == f.args);
-        let requested = preset_default || (explicit && (tier != "--flash" || preset_first || !flash_disables));
+        let requested = preset_default || (explicit && (preset_first || !flash_disables));
         assert_eq!((f.active)(&opts), requested, "unexpected effective state for {:?} in {words:?}", f.args);
     }
 }
 
 #[test]
 fn profile_flags_preserve_each_other_in_both_orders() {
-    for tier in ["--flash", "--pro"] {
-        for first in [true, false] {
-            check(&[], tier, first);
-            for (i, f) in FEATURES.iter().enumerate() {
-                check(&[*f], tier, first);
-                for g in &FEATURES[i+1..] {
-                    check(&[*f, *g], tier, first);
-                    check(&[*g, *f], tier, first);
-                }
+    for first in [true, false] {
+        check(&[], first);
+        for (i, f) in FEATURES.iter().enumerate() {
+            check(&[*f], first);
+            for g in &FEATURES[i+1..] {
+                check(&[*f, *g], first);
+                check(&[*g, *f], first);
             }
-            check(FEATURES, tier, first);
         }
+        check(FEATURES, first);
     }
 }
 
