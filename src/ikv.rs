@@ -1142,25 +1142,9 @@ impl IkvCatalog {
         expected_no_mpp: bool,
         hmac_key: &IkvHmacKey,
     ) -> Result<Self, String> {
-        Self::load_dir_optional_fp(
-            dir,
-            expected_kvb,
-            expected_vocab,
-            Some(expected_model_fp),
-            expected_no_mpp,
-            hmac_key,
+        Self::load_dir_pinned(
+            dir, expected_kvb, expected_vocab, Some(expected_model_fp), expected_no_mpp, hmac_key, None,
         )
-    }
-
-    pub fn load_dir_optional_fp(
-        dir: &Path,
-        expected_kvb: u32,
-        expected_vocab: u32,
-        expected_model_fp: Option<u64>,
-        expected_no_mpp: bool,
-        hmac_key: &IkvHmacKey,
-    ) -> Result<Self, String> {
-        Self::load_dir_pinned(dir, expected_kvb, expected_vocab, expected_model_fp, expected_no_mpp, hmac_key, None)
     }
 
     pub fn load_dir_pinned(
