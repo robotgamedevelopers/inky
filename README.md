@@ -4,6 +4,8 @@
 
 Fast local inference for [**Inkling 2 Mini**](https://thinkingmachines.ai/news/inkling-2-mini/), built specifically for **Apple M5 Macs**.
 
+inky is maintained for serious bug fixes only. New engine development continues in [tachikoma](https://github.com/robotgamedevelopers/tachikoma).
+
 **inky** runs wide across multiple lanes for maximum throughput. It's best if you have at least 128GB of memory.
 
 Not intended for interactive use. Instead, use it as part of a work system like [nova sprint](https://github.com/mas-bandwidth/nova-sprint).
