@@ -679,6 +679,7 @@ fn is_known_cli_command(cmd: &str) -> bool {
             | "-h"
             | "--help"
             | "check"
+            | "score"
             | "rows"
             | "rollback"
             | "verify"
@@ -3673,6 +3674,107 @@ fn check_agreement_gate(agree: usize, compared: usize, allow_mismatch: bool) -> 
             "argmax mismatch: {agree}/{compared} positions agreed with reference (pass --allow-mismatch for exploratory runs)"
         ));
     }
+    Ok(())
+}
+
+/// dev: the capped logits of the real vocabulary at every position of every `id;ids` line, f32 little endian.
+fn dump_logits(eng: &Engine, text: &str, ctx: usize, path: &str) -> Result<(), String> {
+    use std::io::Write;
+    let lane = Lane::new(eng);
+    let eng = eng.on(&lane);
+    eng.reserve(ctx, false);
+    eng.ensure_batch(eng.chunk);
+    eng.ensure_dbatch(1);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?);
+    let mut n = 0;
+    for line in text.lines() {
+        let (id, ids) = line.split_once(';').ok_or("bad line")?;
+        let toks = ids.split(',').map(|x| x.parse::<u32>().map_err(|e| format!("{id}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        eng.reset();
+        eng.try_set_tokens(0, &toks).map_err(|e| e.to_string())?;
+        for pos in 0..toks.len() {
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[engine::Span { lane: eng.lane, p0: pos, t: 1 }], true, false);
+            cb.commit();
+            metal::wait_completed(&cb, "decode", pos)?;
+            let cap = eng.effective_sampler_softcap(0);
+            let b: Vec<u8> = eng.span_logits(0).iter().take(200_058).flat_map(|&x| softcap(x, cap).to_le_bytes()).collect();
+            f.write_all(&b).map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    println!("{n} positions, softcap {}", eng.effective_sampler_softcap(0));
+    Ok(())
+}
+
+/// dev: teacher-forced scoring. `--ref FILE` holds one item per line: `id;prompt ids;output ids` (ids comma
+/// separated). For every output position it takes the reference token's log-probability and whether it is the top
+/// choice; the run of top choices from the start is the length a greedy run would match.
+fn score(o: &Opts) -> Result<(), String> {
+    let text = std::fs::read_to_string(&o.reference).map_err(|e| format!("{}: {e}", o.reference))?;
+    // dev: INK_LENDER=GGUF runs a packed file's attention, gates and router with that file's experts, embedding and head
+    let eng = match std::env::var("INK_LENDER") {
+        Ok(l) => {
+            let get = |p: &str| Engine::validate_model(p, o.ctx, engine::LaneStore::Contiguous).map_err(|e| format!("{p}: {e}"));
+            get(&o.model)?.borrow_experts_and_vocabulary(get(&l)?).into_engine_mode(blocks::KvMode::Fp16, 1024).map_err(|e| e.to_string())?
+        }
+        Err(_) => Engine::load(&o.model, o.ctx),
+    };
+    if let Ok(path) = std::env::var("INK_LOGITS") {
+        return dump_logits(&eng, &text, o.ctx, &path);
+    }
+    let lane = Lane::new(&eng);
+    let eng = eng.on(&lane);
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(eng.chunk);
+    eng.ensure_dbatch(1);
+    let (mut n, mut top, mut sum) = (0usize, 0usize, 0f64);
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(';').collect();
+        let [id, p, out] = f[..] else { return Err(format!("bad line {line:?}")) };
+        let ids = |t: &str| {
+            t.split(',').map(|x| x.parse::<u32>().map_err(|e| format!("{id}: {e}"))).collect::<Result<Vec<_>, _>>()
+        };
+        let (p, out) = (ids(p)?, ids(out)?);
+        let toks: Vec<u32> = p.iter().chain(&out).copied().collect();
+        eng.reset();
+        eng.try_set_tokens(0, &toks).map_err(|e| e.to_string())?;
+        let (mut it, mut is, mut prefix, mut miss) = (0usize, 0f64, None, Vec::new());
+        for pos in 0..toks.len() - 1 {
+            let want = pos + 1 >= p.len();
+            let cb = eng.gpu.cmd();
+            eng.encode_decode(&cb, &[engine::Span { lane: eng.lane, p0: pos, t: 1 }], want, false);
+            cb.commit();
+            metal::wait_completed(&cb, "decode", pos)?;
+            if !want {
+                continue;
+            }
+            let lg: Vec<f32> = eng.span_logits(0).iter().map(|&x| softcap(x, eng.effective_sampler_softcap(0))).collect();
+            let r = toks[pos + 1] as usize;
+            let (a, m) = lg.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+            let z = lg.iter().map(|&x| ((x - m) as f64).exp()).sum::<f64>().ln();
+            is += (lg[r] - m) as f64 - z;
+            if a == r {
+                it += 1;
+            } else {
+                let i = pos + 1 - p.len();
+                prefix.get_or_insert(i);
+                miss.push(format!("{i}:{:.3}", m - lg[r]));
+            }
+        }
+        println!(
+            "{id} n {} top {it} prefix {} lp {:.5} miss {}",
+            out.len(),
+            prefix.unwrap_or(out.len()),
+            is / out.len() as f64,
+            miss.join(",")
+        );
+        n += out.len();
+        top += it;
+        sum += is;
+    }
+    println!("ALL n {n} top {top} share {:.5} lp {:.5}", top as f64 / n as f64, sum / n as f64);
     Ok(())
 }
 
@@ -9971,6 +10073,7 @@ fn main() {
     let _lease = if matches!(cmd.as_str(), "help" | "-h" | "--help") { None } else { enter_inky_mode() };
     match cmd.as_str() {
         "check" => report_cli_result(&cmd, check(&o)),
+        "score" => report_cli_result(&cmd, score(&o)),
         "rows" => rows(&o),
         "rollback" => rollback(&o),
         "verify" => verify(&o),

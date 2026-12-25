@@ -106,6 +106,24 @@ pub struct Layer {
 
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
 
+/// dev: INK_SIDE_F16=1 keeps a GGUF's router and loop matrices as f16 instead of rounding them to BF16.
+pub(super) fn side_f16() -> bool { std::env::var("INK_SIDE_F16").is_ok_and(|v| v == "1") }
+
+/// f32 to IEEE half, for values that are already halves; panics on any other, so nothing is rounded silently.
+fn half_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let (s, e, m) = ((b >> 16) as u16 & 0x8000, ((b >> 23) & 255) as i32 - 127, b & 0x7f_ffff);
+    if x == 0.0 { return s; }
+    assert!((-24..16).contains(&e), "{x} is not a half");
+    if e >= -14 {
+        assert_eq!(m & 0x1fff, 0, "{x} is not a half");
+        return s | (((e + 15) as u16) << 10) | (m >> 13) as u16;
+    }
+    let (full, sh) = (m | 0x80_0000, (-1 - e) as u32);
+    assert_eq!(full & ((1 << sh) - 1), 0, "{x} is not a half");
+    s | (full >> sh) as u16
+}
+
 pub(super) struct Pb { data: Vec<u8> }
 impl Pb {
     /// Appends `bytes` at the next 256-byte boundary and returns their byte offset.
@@ -138,7 +156,13 @@ impl Pb {
     /// The router and loop-controller matrices, 16 bits a weight in the engine's `side_type`: BF16 from a GGUF's f32. A
     /// packed file has them as f16, and some were retrained there, so BF16 would round them; they are kept as they are.
     fn half(&mut self, g: &Gguf, name: &str, shape: &[usize]) -> io::Result<u32> {
-        if g.packed.is_none() { return self.bf16(g, name, shape); }
+        if g.packed.is_none() {
+            if !side_f16() { return self.bf16(g, name, shape); }
+            // dev: a GGUF written from a packed file has the f16 values widened to f32, so this is exact
+            let t = g.tensor(name, shape, &[T_F32])?;
+            let b: Vec<u8> = g.bytes(t).as_chunks::<4>().0.iter().flat_map(|c| half_bits(f32::from_le_bytes(*c)).to_le_bytes()).collect();
+            return Ok(self.raw(&b));
+        }
         Ok(self.raw(g.bytes(g.tensor(name, shape, &[T_F16])?)))
     }
     /// A small matrix that a GGUF quantizes and a packed file keeps as floats. The float form goes into the parameter
@@ -178,8 +202,7 @@ pub struct PreparedModel {
     wscale: f32,
     softcap: f32,
     slot_kind: Vec<(bool, usize)>,
-    #[cfg(test)]
-    lender: Option<Gguf>,
+        lender: Option<Gguf>,
 }
 
 #[cfg(test)]
@@ -219,8 +242,7 @@ mod tests {
 impl PreparedModel {
     /// Takes the experts, embedding and head of an ordinary model of the same architecture, so the packed attention path
     /// runs whole prompts without the packed expert and vocabulary kernels.
-    #[cfg(test)]
-    pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
+        pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
         for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
         (self.tok_embd, self.output) = (from.tok_embd, from.output);
         self.lender = Some(from.g);
@@ -234,8 +256,7 @@ impl PreparedModel {
     }
 
     pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
-        #[cfg(test)]
-        check_runnable(self.g.packed.is_some() && self.lender.is_none())?;
+                check_runnable(self.g.packed.is_some() && self.lender.is_none())?;
         let kv8 = mode == crate::blocks::KvMode::Kv8;
         let kv4 = mode == crate::blocks::KvMode::Kv4;
         let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
@@ -282,7 +303,7 @@ impl PreparedModel {
         };
         let src = format!(
             "{}{}{}\n{}\n{}\n{}\n{}",
-            if projections.is_some() { format!("#define SIDE_F16 1\n{kv_header}") } else { kv_header },
+            if projections.is_some() || side_f16() { format!("#define SIDE_F16 1\n{kv_header}") } else { kv_header },
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
@@ -305,8 +326,7 @@ impl PreparedModel {
         if packed.is_some() {
             for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
         }
-        #[cfg(test)]
-        let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
+                let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
         let lora = {
             use crate::lora::Proj;
             let layers = &self.layers;
@@ -356,8 +376,7 @@ impl PreparedModel {
             eps: self.eps, log_alpha: self.log_alpha, log_floor: self.log_floor,
             situ_beta: self.situ_beta, situ_lbeta: self.situ_lbeta, wscale: self.wscale, softcap: self.softcap,
             packed,
-            #[cfg(test)]
-            lender,
+                        lender,
             g: self.g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act),
             slot_kind: self.slot_kind, qcap: RefCell::new(None), ctr, layers: self.layers, loops: self.loops,
             tok_embd: self.tok_embd, tok_norm: self.tok_norm, output: self.output,
@@ -600,8 +619,7 @@ impl Engine {
         Ok(PreparedModel {
             path: path.to_owned(), max_ctx, t0, g, pb, layers, loops, tok_embd, tok_norm, output, output_norm,
             output_res_query, n_vocab, eps, log_alpha, log_floor, situ_beta, situ_lbeta, wscale, softcap, slot_kind,
-            #[cfg(test)]
-            lender: None,
+                        lender: None,
         })
     }
 }

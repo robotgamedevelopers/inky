@@ -123,7 +123,6 @@ impl Engine {
     /// Encodes `f`, which reads expert or vocabulary weights. In the test binary a packed model can borrow those from a
     /// GGUF (`PreparedModel::borrow_experts_and_vocabulary`), whose file is then bound for `f` alone.
     pub(super) fn on_big_weights(&self, e: &Enc, f: impl FnOnce()) {
-        #[cfg(test)]
         if let Some((buf, _)) = &self.lender {
             e.buf(buf, 0, 0);
             f();

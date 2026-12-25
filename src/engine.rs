@@ -2571,8 +2571,7 @@ pub struct Engine {
     /// Set for a packed weight file (`gguf::packed`).
     packed: Option<packed::PackedProjections>,
     /// A GGUF lending its experts and vocabulary to a packed model, and its file's buffer.
-    #[cfg(test)]
-    lender: Option<(Buf, Gguf)>,
+        lender: Option<(Buf, Gguf)>,
 }
 
 impl Drop for Engine {
@@ -6905,7 +6904,7 @@ impl Engine {
         }
     }
     /// The 16-bit type of the router and loop-controller matrices in the parameter buffer.
-    fn side_type(&self) -> u32 { if self.packed.is_some() { T_F16 } else { T_BF16 } }
+    fn side_type(&self) -> u32 { if self.packed.is_some() || model::side_f16() { T_F16 } else { T_BF16 } }
     fn hseg_pb(off: u32, rows: u32, k: u32, xh: u32, out: u32) -> HSeg {
         HSeg {
             w_lo: off,
