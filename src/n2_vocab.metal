@@ -8,7 +8,10 @@
 //   t1: tiles of 32 rows x 128 columns, 2048 B: 4 chunks of 32 columns, [row][column] nibbles, low first.
 //   t2: 1536 B: two halves of 64 columns, [row][column] low 2 bits; then the top bits, [row][128 columns]. Least significant first.
 //       t1 and t2 weight = level[code] * scale[tile][group of 128][row], rounded once to half.
-//   t3: the experts' layout at rate 8. Weight = byte / 32 * scale[row].
+//   t3: the experts' layout at rate 8. Weight = byte * N2_TRELLIS_UNIT * scale[row].
+#ifndef NO_MPP     // n2_trellis.metal's decode exists only with the tensor unit
+// One table unit: 1/32, times the 8/9 every trellis weight of the format needs (found by matching the reference runtime's tokens).
+constant float N2_TRELLIS_UNIT = 8.0f / 9.0f / 32.0f;
 struct N2HeadArgs { uint pay_lo, pay_hi, sc_lo, sc_hi; uint row0, tok_off, xh_off, out_off; uint T, ldo, pad0, pad1; };   // tok_off: uints into PB
 
 constant float N2_L3[8] = { -2.1519455909729004f, -1.3439092636108398f, -0.756005272269249f, -0.2450941801071167f,
@@ -52,7 +55,6 @@ inline void n2_head_stage(device const uchar * pay, device const half * sc, uint
     }
 }
 
-#ifndef NO_MPP
 template <int N, typename TX, typename CT>
 inline void n2_head_store(thread CT & cT, device float * out, constant N2HeadArgs & a, threadgroup float * f, uint ts, int nt, uint tok, float s, ushort lane) {
     auto o = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(f, dextents<int32_t, 2>(32, N));
@@ -64,7 +66,7 @@ inline void n2_head_store(thread CT & cT, device float * out, constant N2HeadArg
 // Grid: 32-row tiles, 32 threads. N0 + N1 tokens share one unpack; a step of more tokens repeats it.
 template <int TIER, int N0, int N1>
 kernel void k_n2_head(device const uchar * W [[buffer(0)]], device const uint * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                      constant uint * tab [[buffer(3)]], constant N2HeadArgs & a [[buffer(5)]],
+                      constant uint * tab [[buffer(17)]], constant N2HeadArgs & a [[buffer(5)]],
                       uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     typedef typename conditional<TIER == 3, int8_t, half>::type WT;
     threadgroup WT sa[2048] __attribute__((aligned(16)));
@@ -73,7 +75,7 @@ kernel void k_n2_head(device const uchar * W [[buffer(0)]], device const uint * 
     device const half * sc = (device const half *) (W + (ulong(a.sc_hi) << 32 | a.sc_lo));
     device half * xh = (device half *) (A + a.xh_off);
     const uint row = tile * 32 + lane, tok = PB[a.tok_off + a.row0 + row];
-    const float s = TIER == 3 ? float(sc[row]) * (1.0f / 32.0f) : 1.0f;
+    const float s = TIER == 3 ? float(sc[row]) * N2_TRELLIS_UNIT : 1.0f;
     typedef mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(N0, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> M0;
     typedef mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(N1 ? N1 : 8, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> M1;
     auto tW = tensor<threadgroup WT, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(64, 32));
@@ -98,8 +100,10 @@ kernel void k_n2_head(device const uchar * W [[buffer(0)]], device const uint * 
 }
 #define N2_HEAD(TIER, N0, N1) template [[host_name("k_n2_head_t" #TIER "_" #N0 "_" #N1)]] kernel void k_n2_head<TIER, N0, N1>(device const uchar *, device const uint *, device float *, constant uint *, constant N2HeadArgs &, uint, ushort);
 #define N2_HEADS(N0, N1) N2_HEAD(1, N0, N1) N2_HEAD(2, N0, N1) N2_HEAD(3, N0, N1)
-N2_HEADS(8, 0) N2_HEADS(16, 0) N2_HEADS(16, 8) N2_HEADS(24, 0) N2_HEADS(16, 16) N2_HEADS(32, 0)
+#ifdef N2_HEAD_SHAPES     // the bench also times split shapes
+N2_HEADS(16, 8) N2_HEADS(16, 16)
 #endif
+N2_HEADS(8, 0) N2_HEADS(16, 0) N2_HEADS(24, 0) N2_HEADS(32, 0)
 
 // t0: raw rows, rotated at load, f32 in PB at `sc_lo` (float offset). Grid (rows, tokens), 32 threads.
 kernel void k_n2_head_raw(device const uint * PB [[buffer(1)]], device float * A [[buffer(2)]], constant N2HeadArgs & a [[buffer(5)]],
@@ -115,7 +119,7 @@ kernel void k_n2_head_raw(device const uint * PB [[buffer(1)]], device float * A
 // Tests: a checksum of the exact weights of each stored row, sum over k of (2 k + 1) * bits(w[k]) mod 2^32; bits is the half's 16 bits
 // (t1, t2) or the byte as a signed integer (t3). Grid as k_n2_head.
 template <int TIER>
-kernel void k_n2_head_sum(device const uchar * W [[buffer(0)]], device uint * out [[buffer(2)]], constant uint * tab [[buffer(3)]],
+kernel void k_n2_head_sum(device const uchar * W [[buffer(0)]], device uint * out [[buffer(2)]], constant uint * tab [[buffer(17)]],
                           constant N2HeadArgs & a [[buffer(5)]], uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     typedef typename conditional<TIER == 3, int8_t, half>::type WT;
     threadgroup WT sa[2048] __attribute__((aligned(16)));
@@ -139,11 +143,11 @@ struct N2EmbedArgs {
     uint sg_off, q_off, norm_off, out0, out1, stride, tok_off, from_a;      // PB floats; A floats; tokens at `tok_off` words of toks or, with from_a, of A
     float eps; uint pad;                                             // stride: words between tokens
 };
-inline float4 n2_byte4(uint y) { return float4(as_type<char4>(y)) * (1.0f / 32.0f); }
+inline float4 n2_byte4(uint y) { return float4(as_type<char4>(y)) * N2_TRELLIS_UNIT; }
 
 // Grid: tokens, 144 threads: 16 channels each.
 kernel void k_n2_embed(device const uchar * W [[buffer(0)]], device const float * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                       constant uint * tab [[buffer(3)]], constant N2EmbedArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]],
+                       constant uint * tab [[buffer(17)]], constant N2EmbedArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]],
                        uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                        ushort sgi [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float tg[E];
@@ -211,3 +215,4 @@ kernel void k_n2_embed(device const uchar * W [[buffer(0)]], device const float 
         ((device float4 *) (A + a.out1 + t * E + base))[i] = o;
     }
 }
+#endif // NO_MPP

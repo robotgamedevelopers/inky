@@ -53,8 +53,8 @@ fn kl(p: &[f32], q: &[f32]) -> f64 {
     soft(p).iter().zip(soft(q)).filter(|(a, _)| **a > 1e-12).map(|(a, b)| a * (a / b.max(1e-300)).ln()).sum()
 }
 
-/// Whole prompts through packed attention, against a GGUF holding the same weights unpacked. Experts and vocabulary
-/// come from that GGUF in both runs, so any difference is the attention path's. `INKY_PACKED_MODEL` is the packed file,
+/// Whole prompts through packed attention and vocabulary, against a GGUF holding the same weights unpacked. The experts
+/// come from that GGUF in both runs, so any difference is those paths'. `INKY_PACKED_MODEL` is the packed file,
 /// `INKY_UNPACKED_GGUF` its conversion.
 #[test]
 #[ignore = "needs a packed weight file and its GGUF conversion"]
@@ -86,7 +86,7 @@ fn packed_attention_runs_whole_prompts_like_its_gguf() {
         }
         all
     };
-    let eng = prepare(&packed).borrow_experts_and_vocabulary(prepare(&unpacked)).into_engine_mode(KvMode::Fp16, 4096).unwrap();
+    let eng = prepare(&packed).borrow_experts(prepare(&unpacked)).into_engine_mode(KvMode::Fp16, 4096).unwrap();
     let never = Tokenizer::load(&eng.g).endoftext();
     let (mut n, mut same, mut sum, mut worst) = (0, 0, 0.0, 0.0f64);
     for ((prompt, forced), want) in tokens.iter().zip(&want) {

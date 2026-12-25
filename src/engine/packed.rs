@@ -12,7 +12,13 @@ use crate::gguf::packed::{LowRank, Packed, Rotation};
 use crate::n2_attn::{gemm_kernel, low_rank_down, N2GemmArgs, N2RotArgs, N2Seg};
 use std::collections::HashMap;
 
-pub(super) const PACKED_KERNEL_NAMES: &[&str] = &[
+mod vocab;
+pub(super) use vocab::Tokens;
+
+/// Every kernel a packed model needs beyond the ordinary ones.
+pub(super) fn kernel_names() -> impl Iterator<Item = &'static str> { PACKED_KERNEL_NAMES.iter().chain(vocab::KERNEL_NAMES).copied() }
+
+const PACKED_KERNEL_NAMES: &[&str] = &[
     "k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16", "k_n2_gemm_rg4_32", "k_n2_gemm_rg5_16", "k_n2_gemm_rg5_32",
 ];
 pub(super) const LOW_RANK: usize = 32;
@@ -28,8 +34,8 @@ struct Correction { a: u64, down: u32 }
 #[derive(Clone, Copy, Debug)]
 struct Proj { rot: Rot, scale: u64, low_rank: Option<Correction> }
 
-/// The attention projections of a packed file, by the file offset of their payload.
-pub(super) struct PackedProjections { by_payload: HashMap<u64, Proj> }
+/// The attention projections of a packed file, by the file offset of their payload, and its vocabulary's side tables.
+pub(super) struct PackedProjections { by_payload: HashMap<u64, Proj>, vocab: vocab::Vocabulary }
 
 impl PackedProjections {
     /// Reads the small side tables of every layer into `pb`.
@@ -46,7 +52,7 @@ impl PackedProjections {
             add(&l.wq, attn, side.q_low_rank.map(|low| correction(g, low, side.attn_in, pb)));
             add(&l.wo, out, side.o_low_rank.map(|low| correction(g, low, side.o_in, pb)));
         }
-        PackedProjections { by_payload }
+        PackedProjections { by_payload, vocab: vocab::Vocabulary::build(g, packed, pb) }
     }
 }
 
@@ -68,11 +74,15 @@ fn correction(g: &Gguf, low: LowRank, r: Rotation, pb: &mut Pb) -> Correction {
     Correction { a: low.a, down: pb.raw(&bytes) / 4 }
 }
 
-pub(super) fn is_packed_projection(s: &HSeg) -> bool { matches!(s.wtype, T_PK_A4 | T_PK_A5) }
+pub(super) fn is_packed_projection(s: &HSeg) -> bool { matches!(s.wtype, T_PK_A4 | T_PK_A5 | T_PK_VOCAB) }
 
 impl Engine {
     /// `gemm_h` / `gemm_h_dec` for a list holding packed projections. The plain segments keep their own kernels.
     pub(super) fn gemm_packed(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
+        if segs[0].wtype == T_PK_VOCAB {
+            assert_eq!(segs.len(), 1, "the packed head is a dispatch of its own");
+            return self.head_packed(e, cls, &segs[0], t);
+        }
         let proj = self.packed.as_ref().expect("a packed projection needs a packed model");
         if self.skip.get() & (1 << cls) != 0 { return; }
         let b = self.ba.get();
@@ -120,8 +130,8 @@ impl Engine {
         if plain.is_empty() { e.barrier(); } else { self.gemm_h_dec(e, cls, &plain, t, dec); }
     }
 
-    /// Encodes `f`, which reads expert or vocabulary weights. In the test binary a packed model can borrow those from a
-    /// GGUF (`PreparedModel::borrow_experts_and_vocabulary`), whose file is then bound for `f` alone.
+    /// Encodes `f`, which reads expert weights. In the test binary a packed model can borrow those from a
+    /// GGUF (`PreparedModel::borrow_experts`), whose file is then bound for `f` alone.
     pub(super) fn on_big_weights(&self, e: &Enc, f: impl FnOnce()) {
         #[cfg(test)]
         if let Some((buf, _)) = &self.lender {

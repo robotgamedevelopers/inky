@@ -217,12 +217,11 @@ mod tests {
 }
 
 impl PreparedModel {
-    /// Takes the experts, embedding and head of an ordinary model of the same architecture, so the packed attention path
-    /// runs whole prompts without the packed expert and vocabulary kernels.
+    /// Takes the experts of an ordinary model of the same architecture, so packed attention and vocabulary run whole
+    /// prompts without the packed expert kernels.
     #[cfg(test)]
-    pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
+    pub fn borrow_experts(mut self, from: PreparedModel) -> PreparedModel {
         for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
-        (self.tok_embd, self.output) = (from.tok_embd, from.output);
         self.lender = Some(from.g);
         self
     }
@@ -288,7 +287,11 @@ impl PreparedModel {
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal"),
             include_str!("../lora.metal"),
-            if projections.is_some() { include_str!("../n2_attn.metal") } else { "" }
+            if projections.is_some() {
+                concat!(include_str!("../n2_attn.metal"), "\n", include_str!("../n2_trellis.metal"), "\n", include_str!("../n2_vocab.metal"))
+            } else {
+                ""
+            }
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -303,7 +306,7 @@ impl PreparedModel {
         }
         let packed = projections;
         if packed.is_some() {
-            for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
+            for name in super::packed::kernel_names() { gpu.pso(name); }
         }
         #[cfg(test)]
         let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
