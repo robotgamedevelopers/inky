@@ -24,6 +24,8 @@ mod json_grammar;
 mod lora;
 mod memd;
 mod metal;
+#[allow(dead_code)] // used once the packed engine dispatches
+mod n2_attn;
 mod poolgate;
 mod prompt_lookup;
 mod prefix;

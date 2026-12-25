@@ -192,13 +192,14 @@ impl PreparedModel {
             String::new()
         };
         let src = format!(
-            "{}{}{}\n{}\n{}\n{}",
+            "{}{}{}\n{}\n{}\n{}\n{}",
             kv_header,
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal"),
-            include_str!("../lora.metal")
+            include_str!("../lora.metal"),
+            include_str!("../n2_attn.metal")
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;

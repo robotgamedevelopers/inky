@@ -14477,7 +14477,7 @@ pub fn loopcd_blend_row(z3: &mut [f32], z1: &[f32], softcap: f32, omega_max: f32
 }
 
 #[cfg(test)]
-mod sampling_tests;
+pub(crate) mod sampling_tests;
 
 #[cfg(test)]
 mod kv8_tc_tests;
