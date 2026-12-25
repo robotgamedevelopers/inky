@@ -419,7 +419,37 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             ".github/workflows/nightly.yml",
             "engine::tests::tc_attn_cross_kernel_0ulp_m5",
         ),
+        (
+            "src/n2_attn.rs",
+            "packed_gemm_kernels_agree_bit_for_bit",
+            ".github/workflows/nightly.yml",
+            "n2_attn::tests::packed_gemm_kernels_agree_bit_for_bit",
+        ),
+        (
+            "src/engine/packed/experts_tests.rs",
+            "expert_words_hold_the_weights_of_every_rate",
+            ".github/workflows/nightly.yml",
+            "engine::packed::experts::tests::expert_words_hold_the_weights_of_every_rate",
+        ),
+        (
+            "src/engine/packed/experts_tests.rs",
+            "expert_kernels_multiply_by_the_words",
+            ".github/workflows/nightly.yml",
+            "engine::packed::experts::tests::expert_kernels_multiply_by_the_words",
+        ),
         // run by hand: no CI runner holds the packed weights
+        (
+            "src/engine/packed/experts_tests.rs",
+            "expert_words_equal_the_golden_experts",
+            "tests/packed-model.sh",
+            "engine::packed::experts::tests::expert_words_equal_the_golden_experts",
+        ),
+        (
+            "src/engine/packed/tests.rs",
+            "packed_experts_run_whole_prompts_like_their_gguf",
+            "tests/packed-model.sh",
+            "engine::packed::tests::packed_experts_run_whole_prompts_like_their_gguf",
+        ),
         (
             "src/engine/packed/tests.rs",
             "packed_attention_runs_whole_prompts_like_its_gguf",

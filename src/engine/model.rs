@@ -217,18 +217,14 @@ mod tests {
 }
 
 impl PreparedModel {
-    /// Takes the experts, embedding and head of an ordinary model of the same architecture, so the packed attention path
-    /// runs whole prompts without the packed expert and vocabulary kernels.
+    /// Takes the experts, or the embedding and head, or both, of an ordinary model of the same architecture, so that a
+    /// packed path can run whole prompts beside them.
     #[cfg(test)]
-    pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
-        for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
-        self.borrow_vocabulary(from)
-    }
-
-    /// The same for the embedding and head alone.
-    #[cfg(test)]
-    pub fn borrow_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
-        (self.tok_embd, self.output) = (from.tok_embd, from.output);
+    pub fn borrow(mut self, from: PreparedModel, experts: bool, vocabulary: bool) -> PreparedModel {
+        if experts {
+            for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
+        }
+        if vocabulary { (self.tok_embd, self.output) = (from.tok_embd, from.output); }
         self.lender = Some(from.g);
         self
     }
@@ -311,14 +307,14 @@ impl PreparedModel {
         if projections.is_some() && !use_mpp {
             return Err(invalid_model("packed weights need the tensor kernels of an M5 or later"));
         }
-        let packed = projections.map(|proj| {
+        let mut packed = projections;
+        if let Some(run) = &mut packed {
             for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
             let side = self.g.packed.as_ref().expect("projections come from a packed file");
-            let experts = (self.layers[0].gu.ty == T_PK_TRELLIS)
-                .then(|| super::packed::PackedExperts::build(&gpu, &self.g, side, &w))
-                .transpose()?;
-            Ok::<_, io::Error>(super::packed::PackedRun { low_rank: gpu.buffer_with(proj.low_rank_bytes()), proj, experts })
-        }).transpose()?;
+            if self.layers[0].gu.ty == T_PK_TRELLIS {
+                run.experts = Some(super::packed::PackedExperts::build(&gpu, &self.g, side, &w)?);
+            }
+        }
         #[cfg(test)]
         let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
         let lora = {
@@ -638,11 +634,19 @@ impl Engine {
         });
         let kv8 = KV8.load(std::sync::atomic::Ordering::Relaxed);
         let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed);
+        let kv_disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         let mode = crate::blocks::KvMode::from_flags(kv8, kv4).unwrap_or_else(|_| {
             eprintln!("[inky] --kv4 cannot be combined with --kv8");
             std::process::exit(2);
         });
         Self::prepare_model(path, max_ctx, store)
+            .and_then(|prepared| match (&prepared.g.packed, store) {
+                (Some(_), LaneStore::Contiguous) => {
+                    Err(invalid_model("this command decodes one stream at a time, which packed weights have no kernels for"))
+                }
+                (Some(_), _) if kv_disk => Err(invalid_model("--kv-disk does not work with packed weights")),
+                _ => Ok(prepared),
+            })
             .and_then(|prepared| prepared.into_engine_mode(mode, chunk))
             .unwrap_or_else(|err| {
                 eprintln!("[inky] could not load {path}: {err}");

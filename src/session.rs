@@ -48,7 +48,7 @@ impl<'a> Session<'a> {
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         let force_pooled = std::env::var("INK_POOLED_SESSION")
             .is_ok_and(|v| !v.is_empty() && v != "0");
-        let use_pooled = (eng.max_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled)
+        let use_pooled = (eng.max_ctx > crate::engine::MAX_CONTIGUOUS_CONTEXT || force_pooled || eng.batched_only())
             && !crate::engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         let lane = if use_pooled {
             Lane::new_blocked(eng, eng.max_ctx)

@@ -7,7 +7,7 @@ use crate::gguf::packed::TRELLIS_GAIN;
 /// Bytes of one expert in the word buffer: gate/up, then down, 16 bits for every 4 weights.
 const WORDS: usize = GU_WORDS + E * FF / 2;
 const GU_WORDS: usize = E * 2 * FF / 2;
-pub(super) const KERNEL_NAMES: &[&str] =
+const KERNEL_NAMES: &[&str] =
     &["k_n2_exp2_gu", "k_n2_exp2_dn", "k_n2_exp4_gu", "k_n2_exp4_dn", "k_n2_exp8_gu", "k_n2_exp8_dn"];
 
 /// What `n2_experts.metal` takes from the host.
@@ -43,6 +43,7 @@ impl PackedExperts {
         if bytes > gpu.dev.maxBufferLength() {
             return Err(invalid_model("unpacked experts exceed the Metal buffer size limit"));
         }
+        for name in KERNEL_NAMES { gpu.pso(name); }
         let words = gpu.buffer(bytes);
         let table = gpu.buffer_with(&rotated_table(g.at(packed.expert_codebook.lut, 4096)));
         for (i, l) in packed.layers.iter().enumerate() {
@@ -78,17 +79,16 @@ impl Engine {
         let x = run.experts.as_ref().expect("the experts of this model were not borrowed");
         let b = self.ba.get();
         let layer = x.layer[&l.gu.gs];
-        let [gu_in, dn_in] = run.proj.expert_inputs[layer];
+        let [gu_in, dn_in] = run.expert_inputs[layer];
         let rotate = |cls: u32, from: u32, to: u32, r: Rot, rows: usize| {
             if self.skip.get() & (1 << cls) != 0 { return; }
             let k = r.n * r.block;
             e.tag(cls);
             e.pso(&self.gpu.pso("k_n2_rot"));
-            e.bytes(&RotArgs {
+            e.bytes(&N2RotArgs {
                 in_off: from, out_off: to, sg_off: r.sg, q_off: r.q, n: r.n, block: r.block, t: rows as u32,
                 stride_in: k, stride_out: k, in_half: 1, ..Default::default()
             }, 5);
-            e.threadgroup_memory(k as usize * 4, 0);
             e.dispatch((rows, 1, 1), k as usize / 16);
         };
         // The rotation is per token, so it comes before the rows are copied out to their experts.

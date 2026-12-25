@@ -1053,7 +1053,10 @@ fn metal_shader_declarations_and_compiler_validation() {
     let kernels_src = include_str!("../kernels.metal");
     let prefill_src = include_str!("../prefill.metal");
     let bench_src = include_str!("../bench_kernels.metal");
-    let full_src = format!("{kernels_src}\n{prefill_src}\n{bench_src}");
+    let full_src = format!(
+        "{}{kernels_src}\n{prefill_src}\n{bench_src}\n{}\n{}",
+        super::packed::expert_defines(), include_str!("../n2_attn.metal"), include_str!("../n2_experts.metal")
+    );
 
     // Validate dead kernels have been removed and do not linger in shader sources.
     for dead in [
