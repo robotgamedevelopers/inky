@@ -150,4 +150,75 @@ kernel void k_n2_exp(device const uchar * W [[buffer(0)]], device float * A [[bu
     template [[host_name("k_n2_exp" #NA "_gu")]] kernel void k_n2_exp<NA, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, device const uchar *, constant uint *, uint2, ushort); \
     template [[host_name("k_n2_exp" #NA "_dn")]] kernel void k_n2_exp<NA, 0>(device const uchar *, device float *, constant MoeGemmHArgs &, device const uchar *, constant uint *, uint2, ushort);
 N2_EXP(2) N2_EXP(4) N2_EXP(8)
+
+// The same for tiles of many rows, in prefill: NSG simdgroups unpack a 64-row x 64-k tile of bytes together, double buffered, and each
+// multiplies it with its own 16 tokens, so one unpack serves 16 NSG tokens. Grid (expert tiles, 64-row tiles), 32 NSG threads.
+// Tile rows: gate/up 32 gate rows then the 32 up rows, down in order. The epilogue relies on the accumulator layout `k_moe_sg` uses.
+template <int NSG, int SITU>
+kernel void k_n2_exp_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
+                        device const uchar * X [[buffer(8)]], constant uint * tab [[buffer(9)]], uint2 pos [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint sa[2][64 * 16];
+    const uint cb = pos.y;
+    if (pos.x >= ((device const uint *) (A + a.ntiles_off))[0]) return;
+    device const uint * tl = (device const uint *) (A + a.tiles_off) + pos.x * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2], K = a.K, ts0 = sg * 16;
+    const bool on = ts0 < cnt;
+    const int nt = on ? min(16, (int) (cnt - ts0)) : 0;
+    device const half * al = (device const half *) (W + (ulong(a.gs_hi) << 32 | a.gs_lo)) + e * E;
+    // Each of the first 128 threads owns a lane of one of the tile's 4 word blocks: two rows, 4 of the 16 steps of each.
+    const bool act = tid < 128;
+    const uint b = (tid / 32) % 4, ln = tid % 32, r0 = ((ln >> 1) & 3) | ((ln >> 4) << 2), kq = (ln & 1) + ((ln >> 3) & 1) * 2;
+    const uint ra = SITU ? b * 8 + r0 : b * 16 + r0, rb = SITU ? 32 + b * 8 + r0 : b * 16 + 8 + r0;
+    device const ushort4 * wp = (device const ushort4 *) (X + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) (cb * 4 + b) * (K / 128) * 1024 + ln * 32);
+#define N2_STAGE(buf, st) { \
+        device const ushort4 * p = wp + ((st) / 2) * 128 + ((st) & 1); \
+        for (uint i = 0; i < 2; i++) { \
+            const ushort4 h = p[i * 2], ix = h & 4095; \
+            const uint4 y = uint4(tab[ix.x], tab[ix.y], tab[ix.z], tab[ix.w]), one = (uint4(h >> 12) * 0x00204081u) & 0x01010101u; \
+            const uint4 z = (y ^ (one * 0xFFu)) + one; \
+            threadgroup uint * d = sa[buf] + (i ? rb : ra) * 16 + kq; \
+            d[0] = z.x; d[4] = z.y; d[8] = z.z; d[12] = z.w; \
+        } }
+    auto t0 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>((threadgroup int8_t *) sa[0], dextents<int32_t, 2>(64, 64));
+    auto t1 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>((threadgroup int8_t *) sa[1], dextents<int32_t, 2>(64, 64));
+    auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + (on ? ts0 : 0)) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 64, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(t0), float>();
+    if (act) N2_STAGE(0, 0)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 0; st < K / 64; st++) {
+        if (act && st + 1 < K / 64) N2_STAGE((st + 1) & 1, st + 1)
+        if (on) { auto sx = tX.slice(st * 64, 0); if (st & 1) mm.run(sx, t1, cT); else mm.run(sx, t0, cT); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#undef N2_STAGE
+    if (!on) return;
+    const float unit = TRELLIS_GAIN / 32.0f;
+    if (!SITU) {
+        device half * yd = (device half *) (A + a.out_off);
+        for (short q = 0; q < 8; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = cb * 64 + ix[0], t = ts0 + ix[1];
+            if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]) * (float4(*(device const half4 *) (al + r)) * unit));
+        }
+        return;
+    }
+    device half * out = (device half *) (A + a.out_off);
+    for (short q = 0; q < 4; ++q) {
+        const auto ix = cT.get_multidimensional_index(4 * q);          // gate rows r..r+3; quad q+4 holds the matching up rows
+        const uint r = cb * 32 + ix[0], t = ts0 + ix[1];
+        if (t < cnt) {
+            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]) * (float4(*(device const half4 *) (al + r)) * unit);
+            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]) * (float4(*(device const half4 *) (al + FF + r)) * unit);
+            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+            *(device half4 *) (out + (ulong) (as0 + t) * FF + r) = half4(o);
+        }
+    }
+}
+#define N2_EXP_SG(NSG) \
+    template [[host_name("k_n2_exp_sg" #NSG "_gu")]] kernel void k_n2_exp_sg<NSG, 1>(device const uchar *, device float *, constant MoeGemmHArgs &, device const uchar *, constant uint *, uint2, ushort, ushort); \
+    template [[host_name("k_n2_exp_sg" #NSG "_dn")]] kernel void k_n2_exp_sg<NSG, 0>(device const uchar *, device float *, constant MoeGemmHArgs &, device const uchar *, constant uint *, uint2, ushort, ushort);
+N2_EXP_SG(4) N2_EXP_SG(8)
 #endif // NO_MPP

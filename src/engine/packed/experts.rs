@@ -8,7 +8,8 @@ use crate::gguf::packed::TRELLIS_GAIN;
 const WORDS: usize = GU_WORDS + E * FF / 2;
 const GU_WORDS: usize = E * 2 * FF / 2;
 const KERNEL_NAMES: &[&str] =
-    &["k_n2_exp2_gu", "k_n2_exp2_dn", "k_n2_exp4_gu", "k_n2_exp4_dn", "k_n2_exp8_gu", "k_n2_exp8_dn"];
+    &["k_n2_exp2_gu", "k_n2_exp2_dn", "k_n2_exp4_gu", "k_n2_exp4_dn", "k_n2_exp8_gu", "k_n2_exp8_dn",
+      "k_n2_exp_sg4_gu", "k_n2_exp_sg4_dn", "k_n2_exp_sg8_gu", "k_n2_exp_sg8_dn"];
 
 /// What `n2_experts.metal` takes from the host.
 pub(in crate::engine) fn defines() -> String {
