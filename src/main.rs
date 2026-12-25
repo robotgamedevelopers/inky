@@ -7259,7 +7259,30 @@ fn dbatch(o: &Opts) {
     let counts: Vec<usize> =
         std::env::var("INK_LANES").unwrap_or("1,2,8".into()).split(',').map(|v| v.parse().unwrap()).collect();
     let len = pf + nd + 1;
-    let stream = |i: usize| -> Vec<u32> { (0..len).map(|q| base[(97 * i + q) % base.len()]).collect() };
+    // dev: INK_STREAM_DIR holds <i>.txt (a recorded prompt) and <i>.out (its recorded reply tokens): lane i is the last
+    // INK_PF prompt tokens, and its decode steps are fed the recorded reply
+    let recorded: Option<Vec<Vec<u32>>> = std::env::var("INK_STREAM_DIR").ok().map(|d| {
+        let tk = Tokenizer::load(&eng.g);
+        (0..)
+            .map_while(|i| std::fs::read_to_string(format!("{d}/{i}.txt")).ok().map(|t| (i, t)))
+            .map(|(i, t)| {
+                let mut v = tk.encode(&t, true);
+                let keep = pf - std::env::var("INK_STREAM_LEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                assert!(v.len() >= keep, "stream {i} has only {} tokens", v.len());
+                v.drain(..v.len() - keep);
+                v.extend(std::fs::read_to_string(format!("{d}/{i}.out")).unwrap().split_whitespace().map(|x| x.parse::<u32>().unwrap()));
+                assert!(v.len() >= len, "stream {i} reply too short");
+                v.truncate(len);
+                v
+            })
+            .collect()
+    });
+    let stream = |i: usize| -> Vec<u32> {
+        match &recorded {
+            Some(r) => r[i].clone(),
+            None => (0..len).map(|q| base[(97 * i + q) % base.len()]).collect(),
+        }
+    };
     let fnv =
         |v: &[f32]| v.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
     let prefilled = |i: usize| -> Lane {
@@ -7491,6 +7514,25 @@ fn dbatch(o: &Opts) {
                 if let Some(pool) = pool {
                     pool.shutdown();
                 }
+            }
+        }
+        return;
+    }
+    // dev: INK_DB_ROUTES=1 prints which experts each layer visit of each decode step touched, as four hex words
+    if std::env::var("INK_DB_ROUTES").is_ok() {
+        for &n in &counts {
+            let lanes: Vec<Lane> = (0..n).map(prefilled).collect();
+            eng.ensure_dbatch(n);
+            let _ = eng.take_route_log();
+            for q in 0..nd {
+                let sp: Vec<Span> = lanes.iter().map(|l| Span { lane: l, p0: pf + q, t: 1 }).collect();
+                let cb = eng.gpu.cmd();
+                eng.encode_decode(&cb, &sp, true, false);
+                cb.commit();
+                wait_gate(&cb, "routes step", pf + q);
+                let v = eng.take_route_log();
+                let s: Vec<String> = v.iter().map(|m| format!("{:08x}{:08x}{:08x}{:08x}", m[3], m[2], m[1], m[0])).collect();
+                println!("routes {n} {q} {}", s.join(" "));
             }
         }
         return;

@@ -1835,7 +1835,7 @@ impl BArena {
         b.rlog = take_aligned(t * NEXP, 64);
         b.sel = take_aligned(t * 16, 64);
         b.tl = [take_aligned((t * TOPK / 128 + NEXP + 1) * 4, 64), take_aligned((NEXP + 1) * 4, 64)];
-        b.ind = take_aligned(64, 64);
+        b.ind = take_aligned(64 + 4096, 64); // +4096: dev route log (INK_DB_ROUTES)
         b.aw = take_aligned(t * TOPK, 64);
         b.fh = take_aligned(t * E / 2, 64);
         // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group
@@ -5559,6 +5559,17 @@ impl Engine {
             (0..n).map(|i| tiles[i * 4 + 2]).collect::<Vec<u32>>()
         };
         [cls(0), cls(1)]
+    }
+    /// dev (INK_DB_ROUTES): the expert bit masks `k_moe_topk_route_dec` logged since the last call, one per layer visit
+    pub fn take_route_log(&self) -> Vec<[u32; 4]> {
+        let at = self.ba.get().ind as usize + 64;
+        let n = self.borrow_act_slice::<u32>(at, 1, "take_route_log")[0] as usize;
+        let v: Vec<[u32; 4]> = {
+            let s = self.borrow_act_slice::<u32>(at + 1, n * 4, "take_route_log(masks)");
+            (0..n).map(|i| [s[i * 4], s[i * 4 + 1], s[i * 4 + 2], s[i * 4 + 3]]).collect()
+        };
+        unsafe { *(self.act.borrow().contents().as_ptr() as *mut u32).add(at) = 0 };
+        v
     }
     /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
     /// (see the comment above k_gemm_sg in prefill.metal).

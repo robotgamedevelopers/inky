@@ -667,14 +667,18 @@ kernel void k_moe_topk_route_dec(device const uchar * PB [[buffer(1)]], device f
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         uint s = 0, ts[NTC_DEC] = {0, 0};
+        uint4 seen = 0;
         for (int e = 0; e < NEXP; e++) {
             const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed), r = c % 128;
             off[e] = s; s += c;
+            if (c) seen[e >> 5] |= 1u << (e & 31);
             toff[0][e] = ts[0]; toff[1][e] = ts[1];
             ts[0] += c / 128 + (r > 64 ? 1 : 0);
             ts[1] += (r > 0 && r <= 64) ? 1 : 0;
         }
         device uint * ind = (device uint *) (A + a.ind_off);
+        device uint * lg = ind + 64; // dev route log
+        if (lg[0] < 1000) { for (int j = 0; j < 4; j++) lg[1 + lg[0] * 4 + j] = seen[j]; lg[0] += 1; }
         for (int c = 0; c < NTC_DEC; c++) {
             ind[c * 4 + 0] = ts[c] ? (c ? a.gu_y1 : a.gu_y) : 0; ind[c * 4 + 1] = ts[c]; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = ts[c];
             ind[4 * NTC_DEC + c * 4 + 0] = ts[c] ? (c ? a.dn_y1 : a.dn_y) : 0; ind[4 * NTC_DEC + c * 4 + 1] = ts[c]; ind[4 * NTC_DEC + c * 4 + 2] = 1; ind[4 * NTC_DEC + c * 4 + 3] = ts[c];
