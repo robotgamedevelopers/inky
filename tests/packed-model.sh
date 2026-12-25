@@ -5,6 +5,7 @@
 #                                                                  unquantized tensors match an Inkling 2 Mini GGUF
 #   tests/packed-model.sh packed.weights inkling.gguf unpacked.gguf   also: whole prompts, one packed part added at a time,
 #                                                                  against the same weights in a GGUF (M5)
+# With INKY_REFERENCE_OUTPUTS set to greedy outputs of the reference runtime, how closely the packed model follows them.
 # With INKY_PACKED_GOLDEN set to golden experts of the file (see expert_words_equal_the_golden_experts), those too.
 set -eu
 [ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: $0 packed.weights inkling.gguf [unpacked.gguf]" >&2; exit 2; }
@@ -18,4 +19,5 @@ check() {
 packed=$1 reference=$2 unpacked=${3:-}
 check gguf::packed::tests::a_real_packed_file_prepares
 [ -z "$unpacked" ] || check engine::packed::tests::a_packed_model_runs_whole_prompts_like_its_gguf
+[ -z "${INKY_REFERENCE_OUTPUTS:-}" ] || check engine::packed::tests::a_packed_model_follows_reference_outputs
 [ -z "${INKY_PACKED_GOLDEN:-}" ] || check engine::packed::experts::tests::expert_words_equal_the_golden_experts

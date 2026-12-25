@@ -29,7 +29,8 @@ pub(super) fn shaders() -> String {
 pub(super) fn kernel_names() -> impl Iterator<Item = &'static str> { ATTENTION_KERNELS.iter().chain(vocab::KERNEL_NAMES).copied() }
 
 const ATTENTION_KERNELS: &[&str] = &[
-    "k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16", "k_n2_gemm_rg4_32", "k_n2_gemm_rg5_16", "k_n2_gemm_rg5_32",
+    "k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3", "k_n2_gemm_rg4_16_6", "k_n2_gemm_rg4_32_6",
+    "k_n2_gemm_rg5_16_3", "k_n2_gemm_rg5_32_3",
 ];
 pub(super) const LOW_RANK: usize = 32;
 
@@ -99,6 +100,11 @@ pub(super) fn is_packed_projection(s: &HSeg) -> bool { crate::gguf::packed::is_p
 impl Engine {
     /// A packed model has kernels for the batched path only. A session on it uses a paged lane, which decodes there.
     pub fn batched_only(&self) -> bool { self.packed.is_some() }
+
+    /// GPU memory of the experts' words, which a packed model holds beside its file.
+    pub(super) fn packed_expert_bytes(&self) -> usize {
+        self.packed.as_ref().and_then(|p| p.experts.as_ref()).map_or(0, PackedExperts::bytes)
+    }
 
     /// `gemm_h` / `gemm_h_dec` for a list holding packed projections. The plain segments keep their own kernels.
     pub(super) fn gemm_packed(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
