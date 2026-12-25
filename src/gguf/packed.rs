@@ -39,6 +39,9 @@ const KV: usize = 1024;
 const REL: usize = 384;
 /// Rows of the embedding and the head. A GGUF pads both to 201,024; this file holds the real tokens only.
 pub const VOCAB: usize = 200_058;
+/// Factor on every trellis-coded weight beside its row scale. The file does not state it: with 1 the decoded weights are
+/// about a ninth too large, and with 8/9 the model's choices agree with its makers' own outputs.
+pub const TRELLIS_GAIN: f32 = 8.0 / 9.0;
 
 /// Input rotation: signs, then an orthonormal Hadamard over each of `n` blocks of `block`, then `q` (`n` x `n`, row
 /// major) across blocks. Both are f32 at absolute file offsets.

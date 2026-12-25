@@ -4,7 +4,7 @@
 #   tests/packed-model.sh packed.weights inkling.gguf              every tensor binds; the tokenizer, settings and
 #                                                                  unquantized tensors match an Inkling 2 Mini GGUF
 #   tests/packed-model.sh packed.weights inkling.gguf unpacked.gguf   also: whole prompts through packed attention
-#                                                                  against the same weights converted to a GGUF (M5)
+#                                                                  and packed experts, against the same weights converted to a GGUF (M5)
 set -eu
 [ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: $0 packed.weights inkling.gguf [unpacked.gguf]" >&2; exit 2; }
 for f in "$@"; do [ -f "$f" ] || { echo "no file $f" >&2; exit 2; }; done
@@ -17,3 +17,4 @@ check() {
 packed=$1 reference=$2 unpacked=${3:-}
 check gguf::packed::tests::a_real_packed_file_prepares
 [ -z "$unpacked" ] || check engine::packed::tests::packed_attention_runs_whole_prompts_like_its_gguf
+[ -z "$unpacked" ] || check engine::packed::tests::packed_experts_run_whole_prompts_like_their_gguf

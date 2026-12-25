@@ -11,6 +11,9 @@ use crate::gguf::packed::{LowRank, Packed, Rotation};
 use crate::lora::{LoraSlot, KSPLIT, MAX_RANK};
 use std::collections::HashMap;
 
+mod experts;
+pub(super) use experts::{defines as expert_defines, PackedExperts};
+
 pub(super) const PACKED_KERNEL_NAMES: &[&str] = &["k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4", "k_n2_gemm_rg5"];
 /// Up to this many rows the register-fed GEMM reads the weights once for the whole batch.
 const RG_ROWS: usize = 32;
@@ -28,6 +31,8 @@ pub(super) struct PackedProjections {
     by_payload: HashMap<u64, Proj>,
     /// `[k][32]` and `[rows][32]` f32 factors of every correction, in the layout of `lora.metal`
     low_rank: Vec<f32>,
+    /// input rotations of every layer's experts: gate/up, down
+    expert_inputs: Vec<[Rot; 2]>,
 }
 
 fn floats(g: &Gguf, off: u64, n: usize) -> Vec<f32> {
@@ -66,6 +71,7 @@ impl PackedProjections {
         for (l, side) in layers.iter().zip(&packed.layers) {
             let attn = Self::rotation(g, side.attn_in, pb);
             let out = Self::rotation(g, side.o_in, pb);
+            p.expert_inputs.push([side.gu_in, side.dn_in].map(|r| Self::rotation(g, r, pb)));
             for w in [&l.wq, &l.wgate, &l.wk, &l.wv, &l.wrel] {
                 p.by_payload.insert(w.off, Proj { rot: attn, scale: w.gs, low_rank: None });
             }
@@ -124,7 +130,12 @@ struct PkSeg {
 struct PkGemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [PkSeg; 10] }
 
 /// The buffers and tables of an engine running a packed file.
-pub(super) struct PackedRun { pub proj: PackedProjections, pub low_rank: Buf }
+pub(super) struct PackedRun {
+    pub proj: PackedProjections,
+    pub low_rank: Buf,
+    /// `None` when a test borrowed the experts of a GGUF
+    pub experts: Option<PackedExperts>,
+}
 
 pub(super) fn is_packed_projection(s: &HSeg) -> bool { matches!(s.wtype, T_PK_A4 | T_PK_A5) }
 

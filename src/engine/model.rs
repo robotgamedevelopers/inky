@@ -222,6 +222,12 @@ impl PreparedModel {
     #[cfg(test)]
     pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
         for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
+        self.borrow_vocabulary(from)
+    }
+
+    /// The same for the embedding and head alone.
+    #[cfg(test)]
+    pub fn borrow_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
         (self.tok_embd, self.output) = (from.tok_embd, from.output);
         self.lender = Some(from.g);
         self
@@ -288,7 +294,11 @@ impl PreparedModel {
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal"),
             include_str!("../lora.metal"),
-            if projections.is_some() { include_str!("../n2_attn.metal") } else { "" }
+            if projections.is_some() {
+                [super::packed::expert_defines().as_str(), include_str!("../n2_attn.metal"), include_str!("../n2_experts.metal")].concat()
+            } else {
+                String::new()
+            }
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -303,8 +313,12 @@ impl PreparedModel {
         }
         let packed = projections.map(|proj| {
             for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
-            super::packed::PackedRun { low_rank: gpu.buffer_with(proj.low_rank_bytes()), proj }
-        });
+            let side = self.g.packed.as_ref().expect("projections come from a packed file");
+            let experts = (self.layers[0].gu.ty == T_PK_TRELLIS)
+                .then(|| super::packed::PackedExperts::build(&gpu, &self.g, side, &w))
+                .transpose()?;
+            Ok::<_, io::Error>(super::packed::PackedRun { low_rank: gpu.buffer_with(proj.low_rank_bytes()), proj, experts })
+        }).transpose()?;
         #[cfg(test)]
         let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
         let lora = {

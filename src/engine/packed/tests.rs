@@ -74,12 +74,10 @@ fn kl(p: &[f32], q: &[f32]) -> f64 {
     soft(p).iter().zip(soft(q)).filter(|(a, _)| **a > 1e-12).map(|(a, b)| a * (a / b.max(1e-300)).ln()).sum()
 }
 
-/// Whole prompts through packed attention, against a GGUF holding the same weights unpacked. Experts and vocabulary
-/// come from that GGUF in both runs, so any difference is the attention path's. `INKY_PACKED_MODEL` is the packed file,
-/// `INKY_UNPACKED_GGUF` its conversion.
-#[test]
-#[ignore = "needs a packed weight file and its GGUF conversion"]
-fn packed_attention_runs_whole_prompts_like_its_gguf() {
+/// Whole prompts against a GGUF holding the same weights unpacked. What the packed engine borrows comes from that GGUF in
+/// both runs, so any difference is made by the packed paths alone. `INKY_PACKED_MODEL` is the packed file,
+/// `INKY_UNPACKED_GGUF` its conversion, made with the same `TRELLIS_GAIN`.
+fn runs_whole_prompts_like_its_gguf(borrow: impl FnOnce(PreparedModel, PreparedModel) -> PreparedModel) {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
     let (packed, unpacked) = (var("INKY_PACKED_MODEL"), var("INKY_UNPACKED_GGUF"));
     let steps = 48;
@@ -107,7 +105,7 @@ fn packed_attention_runs_whole_prompts_like_its_gguf() {
         }
         all
     };
-    let eng = prepare(&packed).borrow_experts_and_vocabulary(prepare(&unpacked)).into_engine_mode(KvMode::Fp16, 4096).unwrap();
+    let eng = borrow(prepare(&packed), prepare(&unpacked)).into_engine_mode(KvMode::Fp16, 4096).unwrap();
     let never = Tokenizer::load(&eng.g).endoftext();
     let (mut n, mut same, mut sum, mut worst) = (0, 0, 0.0, 0.0f64);
     for ((prompt, forced), want) in tokens.iter().zip(&want) {
@@ -127,4 +125,16 @@ fn packed_attention_runs_whole_prompts_like_its_gguf() {
     }
     println!("{n} positions: same top token at {same}, mean KL {:.6}, worst {worst:.6}", sum / f64::from(n));
     assert!(sum / f64::from(n) < 0.01 && same as f64 > 0.95 * f64::from(n));
+}
+
+#[test]
+#[ignore = "needs a packed weight file and its GGUF conversion"]
+fn packed_attention_runs_whole_prompts_like_its_gguf() {
+    runs_whole_prompts_like_its_gguf(PreparedModel::borrow_experts_and_vocabulary);
+}
+
+#[test]
+#[ignore = "needs a packed weight file and its GGUF conversion"]
+fn packed_experts_run_whole_prompts_like_their_gguf() {
+    runs_whole_prompts_like_its_gguf(PreparedModel::borrow_vocabulary);
 }

@@ -11055,6 +11055,8 @@ impl Engine {
             self.gemm(e, C_ROUTER, &[rs], n);
         }
         let tile = 32usize;
+        let packed_experts = l.gu.ty == T_PK_TRELLIS;
+        let (gu_y, dn_y) = if packed_experts { Self::EXPERT_BLOCKS } else { ((FF / 32) as u32, (E / 64) as u32) };
         let old_moe_dec = switches::env("INK_OLD_MOE_DEC");
         let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
             && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
@@ -11095,8 +11097,8 @@ impl Engine {
                 inv_off: b.inv,
                 aw_off: b.aw,
                 ind_off: b.ind,
-                gu_y: (FF / 32) as u32,
-                dn_y: (E / 64) as u32,
+                gu_y,
+                dn_y,
                 tiles_off: b.tl,
                 pad: [0; 3],
             };
@@ -11119,8 +11121,8 @@ impl Engine {
                     inv_off: b.inv,
                     aw_off: b.aw,
                     ind_off: b.ind,
-                    gu_y: (FF / 32) as u32,
-                    dn_y: (E / 64) as u32,
+                    gu_y,
+                    dn_y,
                     tiles_off: b.tl,
                     pad: [0; 2],
                 };
@@ -11140,7 +11142,7 @@ impl Engine {
             }
         }
         // The expert slot: reads the routed rows (`b.fh`, `b.perm`, tiles) and leaves each assignment's output in `b.yd`.
-        self.on_big_weights(e, || {
+        if packed_experts { self.packed_experts(e, l, sh(b.fh, E / 2), n, grp_moe_dec.then_some(dec_tl_offs)); } else { self.on_big_weights(e, || {
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32,
@@ -11350,7 +11352,7 @@ impl Engine {
             let (grid, tg) = moe_grid(E);
             self.go(e, C_DOWN, mg, &dn, grid, tg);
         }
-        });
+        }); }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
             self.go(e, C_COMB2, "k_moe_comb_h", &ca, (n, E.div_ceil(1024), 1), 256);
