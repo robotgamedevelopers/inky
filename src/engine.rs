@@ -1869,7 +1869,7 @@ impl BArena {
     fn with_packed_scratch(mut self) -> BArena {
         let mut take = |n: usize| { let r = self.end; self.end += (n.div_ceil(64) * 64) as u32; r };
         self.pk_x = [take(self.cap * NH * HD / 2), take(self.cap * E / 2), take(self.cap * E / 2)];
-        self.pk_g = take(self.cap * packed::LOW_RANK);
+        self.pk_g = take(self.cap * crate::n2_attn::down_floats(3072));
         self
     }
     fn vec(&self, i: usize) -> u32 {
