@@ -63,36 +63,55 @@ inline half n2_situ(float gt, float up, float aw, constant MoeGemmHArgs & a) {
     return half((aw * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su);
 }
 
-// ---- plain arithmetic: lane = row, TT tokens a pass. P: matrices a lane walks together (gate and up: 2, down: 1)
-template <uint R, int TT, int TB, int SITU, typename TAB>
+// ---- plain arithmetic: lane = row, TT tokens a pass. P: matrices a lane walks together (gate and up: 2, down: 1). Four steps at a time,
+// so that only 16 weights and their activations are live. HF: products gathered in half over a chunk (16 terms a component; bytes up to
+// 127 times activations of order one stay far below half's range), then added in float.
+template <uint R, int TT, int TB, int SITU, int HF, typename TAB>
 inline void n2_pass_alu(device float * A, constant MoeGemmHArgs & a, device const uchar * we, device const half * al, uint tile, uint tok, ushort lane, TAB tab) {
     constexpr int P = SITU ? 2 : 1;
     const uint K = a.K, nc = K / 64, cb = 64 * R, tb = nc * cb;
-    device const half * x = (device const half *) (A + a.xh_off) + (ulong) tok * K;
+    device const half4 * x = (device const half4 *) ((device const half *) (A + a.xh_off) + (ulong) tok * K);
     float sum[P][TT];
     uint prev[P];
     #pragma unroll
     for (int p = 0; p < P; p++) for (int t = 0; t < TT; t++) sum[p][t] = 0;
     for (uint c = 0; c < nc; c++) {
-        half4 xv[16][TT];
-        #pragma unroll
-        for (int t = 0; t < TT; t++) for (uint u = 0; u < 16; u++) xv[u][t] = ((device const half4 *) (x + t * K + c * 64))[u];
+        uint w[P][4];
+        half4 hs[P][TT];
         #pragma unroll
         for (int p = 0; p < P; p++) {
             device const uchar * base = we + (ulong) (tile + p * (FF / 32)) * tb;
-            uint w[4]; uint4 o[4];
-            if (c % 9 == 0) { n2_words<R>(base + (c + 8) * cb, lane, w); prev[p] = n2_tail<R>(w); }
-            n2_words<R>(base + c * cb, lane, w);
-            n2_chunk<R, TB>(prev[p], w, tab, o);
-            prev[p] = n2_tail<R>(w);
+            if (c % 9 == 0) { n2_words<R>(base + (c + 8) * cb, lane, w[p]); prev[p] = n2_tail<R>(w[p]); }
+            n2_words<R>(base + c * cb, lane, w[p]);
             #pragma unroll
-            for (uint u = 0; u < 16; u++) {
-                const float4 v = float4(as_type<char4>(o[u / 4][u % 4]));
+            for (int t = 0; t < TT; t++) hs[p][t] = 0;
+        }
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            half4 xv[4][TT];
+            #pragma unroll
+            for (int t = 0; t < TT; t++) for (uint u = 0; u < 4; u++) xv[u][t] = x[t * (K / 4) + c * 16 + q * 4 + u];
+            #pragma unroll
+            for (int p = 0; p < P; p++) {
+                const ushort4 st = q == 0 ? n2_states4<R, 0>(prev[p], w[p]) : q == 1 ? n2_states4<R, 1>(prev[p], w[p]) : q == 2 ? n2_states4<R, 2>(prev[p], w[p]) : n2_states4<R, 3>(prev[p], w[p]);
+                const uint4 o = n2_code<TB>(st, tab);
                 #pragma unroll
-                for (int t = 0; t < TT; t++) {
-                    const float4 z = float4(xv[u][t]);
-                    sum[p][t] = fma(v.w, z.w, fma(v.z, z.z, fma(v.y, z.y, fma(v.x, z.x, sum[p][t]))));
+                for (uint u = 0; u < 4; u++) {
+                    const half4 v = half4(as_type<char4>(o[u]));
+                    #pragma unroll
+                    for (int t = 0; t < TT; t++) {
+                        if (HF) hs[p][t] = fma(v, xv[u][t], hs[p][t]);
+                        else { const float4 f = float4(v), z = float4(xv[u][t]); sum[p][t] = fma(f.w, z.w, fma(f.z, z.z, fma(f.y, z.y, fma(f.x, z.x, sum[p][t])))); }
+                    }
                 }
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < P; p++) {
+            prev[p] = n2_tail<R>(w[p]);
+            if (HF) {
+                #pragma unroll
+                for (int t = 0; t < TT; t++) sum[p][t] += (float(hs[p][t].x) + float(hs[p][t].y)) + (float(hs[p][t].z) + float(hs[p][t].w));
             }
         }
     }
@@ -104,14 +123,14 @@ inline void n2_pass_alu(device float * A, constant MoeGemmHArgs & a, device cons
         else ((device half *) (A + a.out_off))[(ulong) (tok + t) * a.ldo + row] = half(sum[0][t] * s0);
     }
 }
-template <uint R, int TB, int SITU, typename TAB>
+template <uint R, int TB, int SITU, int HF, typename TAB>
 inline void n2_tile_alu(device float * A, constant MoeGemmHArgs & a, device const uchar * we, device const half * al, uint tile, uint as0, uint cnt, ushort lane, TAB tab) {
     uint t = 0;
-    for (; t + 4 <= cnt; t += 4) n2_pass_alu<R, 4, TB, SITU>(A, a, we, al, tile, as0 + t, lane, tab);
+    for (; t + 4 <= cnt; t += 4) n2_pass_alu<R, 4, TB, SITU, HF>(A, a, we, al, tile, as0 + t, lane, tab);
     switch (cnt - t) {
-        case 3: n2_pass_alu<R, 3, TB, SITU>(A, a, we, al, tile, as0 + t, lane, tab); break;
-        case 2: n2_pass_alu<R, 2, TB, SITU>(A, a, we, al, tile, as0 + t, lane, tab); break;
-        case 1: n2_pass_alu<R, 1, TB, SITU>(A, a, we, al, tile, as0 + t, lane, tab); break;
+        case 3: n2_pass_alu<R, 3, TB, SITU, HF>(A, a, we, al, tile, as0 + t, lane, tab); break;
+        case 2: n2_pass_alu<R, 2, TB, SITU, HF>(A, a, we, al, tile, as0 + t, lane, tab); break;
+        case 1: n2_pass_alu<R, 1, TB, SITU, HF>(A, a, we, al, tile, as0 + t, lane, tab); break;
         default: break;
     }
 }
@@ -124,14 +143,18 @@ inline void n2_tile_mpp(device float * A, constant MoeGemmHArgs & a, device cons
     constexpr int P = SITU ? 2 : 1;
     const uint K = a.K, nc = K / 64, cb = 64 * R, tb = nc * cb;
     typedef mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(TM, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> MM;
-    for (uint g0 = 0; g0 < cnt; g0 += TM) {
-        const int nt = min(TM, (int) (cnt - g0));
+    for (uint g0 = 0; g0 < cnt; g0 += 2 * TM) {
+        const int na = min(TM, (int) (cnt - g0)), nb = max(0, min(TM, (int) (cnt - g0) - TM));
         MM mm;
-        auto tX = tensor((device half *) (A + a.xh_off) + (ulong) (as0 + g0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+        device half * xh = (device half *) (A + a.xh_off);
+        auto xa = tensor(xh + (ulong) (as0 + g0) * K, dextents<int32_t, 2>((int) K, na), array<int, 2>({1, (int) K}));
+        auto xb = tensor(xh + (ulong) (as0 + g0 + (nb ? TM : 0)) * K, dextents<int32_t, 2>((int) K, nb ? nb : 1), array<int, 2>({1, (int) K}));
         auto t0 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(64, 32));
         auto t1 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(sa + (P - 1) * 2048, dextents<int32_t, 2>(64, 32));
-        auto c0 = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(t0), float>();
-        auto c1 = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(t1), float>();
+        auto a0 = mm.template get_destination_cooperative_tensor<decltype(xa), decltype(t0), float>();
+        auto a1 = mm.template get_destination_cooperative_tensor<decltype(xa), decltype(t1), float>();
+        auto b0 = mm.template get_destination_cooperative_tensor<decltype(xb), decltype(t0), float>();
+        auto b1 = mm.template get_destination_cooperative_tensor<decltype(xb), decltype(t1), float>();
         uint prev[P];
         for (uint c = 0; c < nc; c++) {
             #pragma unroll
@@ -146,27 +169,41 @@ inline void n2_tile_mpp(device float * A, constant MoeGemmHArgs & a, device cons
                 d[0] = o[0]; d[1] = o[1]; d[2] = o[2]; d[3] = o[3];
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            auto sx = tX.slice(c * 64, 0);
-            mm.run(sx, t0, c0);
-            if (SITU) mm.run(sx, t1, c1);
+            auto sx = xa.slice(c * 64, 0);
+            mm.run(sx, t0, a0);
+            if (SITU) mm.run(sx, t1, a1);
+            if (nb) { auto sy = xb.slice(c * 64, 0); mm.run(sy, t0, b0); if (SITU) mm.run(sy, t1, b1); }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup float * f0 = (threadgroup float *) sa, * f1 = f0 + 32 * TM;
-        auto o0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(f0, dextents<int32_t, 2>(32, TM));
-        auto o1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(f1, dextents<int32_t, 2>(32, TM));
-        c0.store(o0); if (SITU) c1.store(o1);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint row = tile * 32 + lane;
         const float s0 = float(al[row]) * (1.0f / 32.0f), s1 = SITU ? float(al[FF + row]) * (1.0f / 32.0f) : 0.0f;
-        for (int t = 0; t < nt; t++) {
-            if (SITU) ((device half *) (A + a.out_off))[(ulong) (as0 + g0 + t) * FF + row] = n2_situ(f0[t * 32 + lane] * s0, f1[t * 32 + lane] * s1, A[a.aw_off + as0 + g0 + t], a);
-            else ((device half *) (A + a.out_off))[(ulong) (as0 + g0 + t) * a.ldo + row] = half(f0[t * 32 + lane] * s0);
+        threadgroup float * f0 = (threadgroup float *) sa, * f1 = f0 + 512;
+        for (int h = 0; h < (nb ? 2 : 1); h++) {
+            auto o0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(f0, dextents<int32_t, 2>(32, TM));
+            auto o1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(f1, dextents<int32_t, 2>(32, TM));
+            // a tile holds 512 floats: gate and up go one after the other
+            float g[TM];
+            if (h) b0.store(o0); else a0.store(o0);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (SITU) {
+                #pragma unroll
+                for (int t = 0; t < TM; t++) g[t] = f0[t * 32 + lane] * s0;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (h) b1.store(o1); else a1.store(o1);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int t = 0; t < (h ? nb : na); t++) {
+                const uint tk = as0 + g0 + h * TM + t;
+                if (SITU) ((device half *) (A + a.out_off))[(ulong) tk * FF + row] = n2_situ(g[t], f1[t * 32 + lane] * s1, A[a.aw_off + tk], a);
+                else ((device half *) (A + a.out_off))[(ulong) tk * a.ldo + row] = half(f0[t * 32 + lane] * s0);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 #endif
-// AP 0: plain arithmetic; 8, 16: tensor unit with that many tokens a tile. Grid (row tiles, experts), 32 threads.
+// AP 0: plain arithmetic in float, 1: in half; 8, 16: tensor unit with that many tokens a tile; 100 + n: plain half for experts with up to n
+// tokens, tensor unit (16) above. Grid (row tiles, experts), 32 threads.
 template <int AP, int TB, int SITU>
 kernel void k_n2_moe(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant uint * tab [[buffer(3)]],
                      constant N2MoeArgs & na [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -177,11 +214,11 @@ kernel void k_n2_moe(device const uchar * W [[buffer(0)]], device float * A [[bu
     device const uint * mt = (device const uint *) (W + (ulong(na.meta_hi) << 32 | na.meta_lo)) + e * 4;
     device const uchar * we = W + (ulong(na.pay_hi) << 32 | na.pay_lo) + mt[2 + na.which];
     device const half * al = (device const half *) (W + (ulong(na.al_hi) << 32 | na.al_lo)) + e * E;
-    threadgroup int8_t sa[AP ? 2048 * (SITU ? 2 : 1) : 16] __attribute__((aligned(16)));
+    threadgroup int8_t sa[AP > 1 ? 2048 * (SITU ? 2 : 1) : 16] __attribute__((aligned(16)));
 #ifndef NO_MPP
-#define N2_GO(R) if (AP) n2_tile_mpp<R, AP ? AP : 8, TB, SITU>(A, a, we, al, tgq.x, as0, cnt, lane, tab, sa); else n2_tile_alu<R, TB, SITU>(A, a, we, al, tgq.x, as0, cnt, lane, tab);
+#define N2_GO(R) if (AP > 1 && !(AP > 100 && cnt <= uint(AP - 100))) n2_tile_mpp<R, (AP > 100 ? 16 : AP > 1 ? AP : 8), TB, SITU>(A, a, we, al, tgq.x, as0, cnt, lane, tab, sa); else n2_tile_alu<R, TB, SITU, (AP != 0)>(A, a, we, al, tgq.x, as0, cnt, lane, tab);
 #else
-#define N2_GO(R) n2_tile_alu<R, TB, SITU>(A, a, we, al, tgq.x, as0, cnt, lane, tab);
+#define N2_GO(R) n2_tile_alu<R, TB, SITU, (AP != 0)>(A, a, we, al, tgq.x, as0, cnt, lane, tab);
 #endif
     switch (mt[na.which]) {
         case 4: N2_GO(4) break;
@@ -194,9 +231,9 @@ kernel void k_n2_moe(device const uchar * W [[buffer(0)]], device float * A [[bu
 #define N2_MOE(AP, TB) \
     template [[host_name("k_n2_moe_" #AP "_" #TB "_gu")]] kernel void k_n2_moe<AP, TB, 1>(device const uchar *, device float *, constant uint *, constant N2MoeArgs &, uint2, ushort); \
     template [[host_name("k_n2_moe_" #AP "_" #TB "_dn")]] kernel void k_n2_moe<AP, TB, 0>(device const uchar *, device float *, constant uint *, constant N2MoeArgs &, uint2, ushort);
-N2_MOE(0, 0) N2_MOE(0, 1)
+N2_MOE(0, 1) N2_MOE(1, 1)
 #ifndef NO_MPP
-N2_MOE(8, 0) N2_MOE(8, 1) N2_MOE(16, 0) N2_MOE(16, 1)
+N2_MOE(16, 1) N2_MOE(101, 1) N2_MOE(102, 1) N2_MOE(103, 1)
 #endif
 
 // Unpack one expert matrix to bytes, for checks against the reference decoder: X[row][K]. Grid (row tiles, 1).
