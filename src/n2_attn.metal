@@ -133,7 +133,7 @@ struct N2Seg {
     uint pay_lo, pay_hi, sc_lo, sc_hi, bits, nrows, K, tile_start, xh_off, out_off, ldo, hout;
     uint a_lo, a_hi, g_off, rank;    // rank != 0: Y[t][r] += sum_j a[r][j] g[t][j], a = half [nrows][32] in W
 };
-struct N2GemmArgs { uint nseg, T, pad0, pad1; N2Seg seg[10]; };
+struct N2GemmArgs { uint nseg, T, split, pad1; N2Seg seg[10]; };   // split: the column split of every segment (see k_n2_gemm)
 
 // 16 weights (sub = 0..7) of the 128-column group g of row r
 template <uint BITS>
@@ -175,42 +175,33 @@ template [[host_name("k_n2_unpack5")]] kernel void k_n2_unpack<5>(device const u
 #define N2_OP(N) mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(N, DEC_M, DEC_K, false, true, false, \
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup>
 
-// The accumulated tile (N token rows x 16 matrix rows) out, with the low-rank correction when the segment has one
-template <int N, typename CT>
-inline void n2_store(thread CT & cT, constant N2Seg & S, device const uchar * W, device float * A, threadgroup float * my, uint ts, int nt, uint rb, ushort lane) {
-    if (!S.hout && !S.rank) {
-        auto tC = tensor(A + S.out_off + (ulong) ts * S.ldo + rb, dextents<int32_t, 2>(DEC_M, nt), array<int, 2>({1, (int) S.ldo}));
-        cT.store(tC);
-        return;
-    }
-    auto tOut = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(my, dextents<int32_t, 2>(DEC_M, N));
-    cT.store(tOut);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const uint r4 = (lane % 4) * 4;
-    device const half4 * la = (device const half4 *) (W + (ulong(S.a_hi) << 32 | S.a_lo)) + (rb + r4) * 8;
-    for (uint t = lane / 4; t < uint(nt); t += 8) {
-        float4 v = *(threadgroup const float4 *) (my + t * DEC_M + r4);
-        if (S.rank) {
-            device const float4 * g = (device const float4 *) (A + S.g_off + (ts + t) * 32);
-            for (uint j = 0; j < 8; j++) v += float4(dot(float4(la[j]), g[j]), dot(float4(la[8 + j]), g[j]), dot(float4(la[16 + j]), g[j]), dot(float4(la[24 + j]), g[j]));
-        }
-        if (S.hout) *(device half4 *) ((device half *) (A + S.out_off) + (ulong) (ts + t) * S.ldo + rb + r4) = half4(v);
-        else *(device float4 *) (A + S.out_off + (ulong) (ts + t) * S.ldo + rb + r4) = v;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-}
+// The columns of a row are cut into `split` runs of whole 128-column groups, [i * ng / split, (i + 1) * ng / split); each run is one
+// tensor accumulation from zero and the partial sums are added in run order. Every kernel here uses the same cut for the same matrix,
+// so prefill and decode give the same bits. The cut is what lets the register-fed kernel put several simdgroups on one row block.
 
-// Y[t][r] = sum_k Xh[t][k] W[r][k], Xh half [T][K]. grid (token tiles of 16 * NSG, row tiles of 16), NSG * 32 threads: the ring of
-// k_gemm_dec_sg, staging from the packed tiles.
-template <int NSG, uint BITS>
+// one finished 4-row value out, with the low-rank correction when the segment has one. la: rows r .. r + 3 of a
+inline void n2_out(float4 v, constant N2Seg & S, device const half4 * la, device float * A, uint t, uint r) {
+    if (S.rank) {
+        device const float4 * g = (device const float4 *) (A + S.g_off + t * 32);
+        for (uint j = 0; j < 8; j++) v += float4(dot(float4(la[j]), g[j]), dot(float4(la[8 + j]), g[j]), dot(float4(la[16 + j]), g[j]), dot(float4(la[24 + j]), g[j]));
+    }
+    if (S.hout) *(device half4 *) ((device half *) (A + S.out_off) + (ulong) t * S.ldo + r) = half4(v);
+    else *(device float4 *) (A + S.out_off + (ulong) t * S.ldo + r) = v;
+}
+inline device const half4 * n2_up(device const uchar * W, constant N2Seg & S, uint r) { return (device const half4 *) (W + (ulong(S.a_hi) << 32 | S.a_lo)) + r * 8; }
+
+// Y[t][r] = sum_k Xh[t][k] W[r][k], Xh half [T][K], for many tokens. grid (token tiles of 64, row tiles of 16), 128 threads: the ring
+// of k_gemm_dec_sg, staging from the packed tiles; four simdgroups of 16 tokens share one unpacked tile.
+template <uint BITS>
 kernel void k_n2_gemm(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant N2GemmArgs & args [[buffer(5)]],
                       uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half sa[2][DEC_M * DEC_K];
+    threadgroup float part[4][DEC_M * 16];
     uint si = 0;
     while (si + 1 < args.nseg && tgq.y >= args.seg[si + 1].tile_start) si++;
     constant N2Seg & S = args.seg[si];
-    const uint r0 = (tgq.y - S.tile_start) * DEC_M, t0 = (tgq.x * NSG + sg) * 16, K = S.K, T = args.T, ng = K / DEC_K;
+    const uint r0 = (tgq.y - S.tile_start) * DEC_M, t0 = (tgq.x * 4 + sg) * 16, K = S.K, T = args.T, ng = K / DEC_K;
     const bool on = t0 < T;
     const int nt = on ? min(16, (int) (T - t0)) : 0;
     device const uchar * pay = W + (ulong(S.pay_hi) << 32 | S.pay_lo);
@@ -218,31 +209,40 @@ kernel void k_n2_gemm(device const uchar * W [[buffer(0)]], device float * A [[b
     auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[0], dextents<int32_t, 2>(DEC_K, DEC_M));
     auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa[1], dextents<int32_t, 2>(DEC_K, DEC_M));
     auto tX = tensor((device half *) (A + S.xh_off) + (ulong) (on ? t0 : 0) * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(part[sg], dextents<int32_t, 2>(DEC_M, 16));
     DEC_SGOP(mm);
-    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
-    const uint th = tid % 128, sub = th % 8, r = r0 + th / 8, widx = (th / 8) * DEC_K + sub * 16;
-    const bool mine = tid < 128;
+    const uint sub = tid % 8, r = r0 + tid / 8, widx = (tid / 8) * DEC_K + sub * 16, r4 = (lane % 4) * 4;
     half4 wv[4];
-    if (mine) { n2_stage<BITS>(pay, sc, ng, r, 0, sub, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
+    n2_stage<BITS>(pay, sc, ng, r, 0, sub, wv);
+    for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 v[2] = {0.0f, 0.0f};         // tokens lane / 4 and lane / 4 + 8, rows r4 .. r4 + 3
     uint buf = 0;
-    for (uint g = 0; g < ng; g++) {
-        const bool more = mine && g + 1 < ng;
-        if (more) n2_stage<BITS>(pay, sc, ng, r, g + 1, sub, wv);
-        if (on) { auto sx = tX.slice(g * DEC_K, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
-        if (more) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1u] + widx))[i] = wv[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        buf ^= 1u;
+    for (uint c = 0; c < args.split; c++) {
+        auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
+        for (uint g = c * ng / args.split; g < (c + 1) * ng / args.split; g++) {
+            const bool more = g + 1 < ng;
+            if (more) n2_stage<BITS>(pay, sc, ng, r, g + 1, sub, wv);
+            if (on) { auto sx = tX.slice(g * DEC_K, 0); if (buf == 0) mm.run(sx, tA0, cT); else mm.run(sx, tA1, cT); }
+            if (more) for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[buf ^ 1u] + widx))[i] = wv[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1u;
+        }
+        if (!on) continue;
+        cT.store(tP);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < 2; q++) v[q] += *(threadgroup const float4 *) (part[sg] + (lane / 4 + q * 8) * DEC_M + r4);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (!on) return;
-    n2_store<16>(cT, S, W, A, ((threadgroup float *) sa) + uint(sg) * 256, t0, nt, r0, lane);
+    device const half4 * la = n2_up(W, S, r0 + r4);
+    for (uint q = 0; q < 2; q++) if (lane / 4 + q * 8 < uint(nt)) n2_out(v[q], S, la, A, t0 + lane / 4 + q * 8, r0 + r4);
 }
-template [[host_name("k_n2_gemm4")]] kernel void k_n2_gemm<4, 4>(device const uchar *, device float *, constant N2GemmArgs &, uint2, ushort, ushort, ushort);
-template [[host_name("k_n2_gemm5")]] kernel void k_n2_gemm<4, 5>(device const uchar *, device float *, constant N2GemmArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_n2_gemm4")]] kernel void k_n2_gemm<4>(device const uchar *, device float *, constant N2GemmArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_n2_gemm5")]] kernel void k_n2_gemm<5>(device const uchar *, device float *, constant N2GemmArgs &, uint2, ushort, ushort, ushort);
 
 // The register-fed form (see k_moe_dec_rg for the cooperative-tensor layout): one simdgroup computes 16 rows, each lane unpacking its
-// 64 weights of a 128-column step (rows r0 and r0 + 8, columns kb + 16 m + i) straight into the right-input tensor. No staging, no
-// barriers. Up to 32 tokens share one read of the weights. Same halves, same order, same result as k_n2_gemm.
+// 64 weights of a 128-column step (rows r0 and r0 + 8, columns kb + 16 m + i) straight into the right-input tensor, with no
+// staging. Same halves, same order, same bits as k_n2_gemm.
 struct N2Raw { uint q[2][4]; uint h[2][2]; float s[2][2]; };
 
 template <uint BITS>
@@ -282,38 +282,47 @@ inline void n2_rg_unpack(thread const N2Raw & w, thread RT & rT) {
 
 
 
-// grid (row tiles of 16 over all segments), 32 threads. A matmul costs its full N token rows whatever T is, so N = 16 serves up to 16
-// tokens and N = 32 the rest. M5 Pro, one layer's six matrices: T = 1 88 us, 16 98 us, 24 118 us, 32 119 us (Q8_0 rows through
-// k_gemm_dec_sg4: 139, 166, 172, 177). From 48 tokens the staged k_n2_gemm is as fast or faster (184 against 231 us).
-template <uint BITS, int N>
+// grid (row tiles of 16 over all segments), 32 * SPLIT threads, T <= N: simdgroup i takes run i of the columns. A tensor multiply costs
+// its full N token rows whatever T is, so N = 16 serves up to 16 tokens and N = 32 the rest; above 32 k_n2_gemm shares its tiles better.
+// One simdgroup per row block leaves a 40-core GPU half empty and waiting on long chains: M5 Max, 24 tokens, q k v og rel 48 us and
+// o 39 us unsplit, 37 us split by 3 and 15 us split by 6.
+template <uint BITS, int N, int SPLIT>
 kernel void k_n2_gemm_rg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant N2GemmArgs & args [[buffer(5)]],
-                         uint tgq [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float my[DEC_M * N];
+                         uint tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[SPLIT][DEC_M * N];
+    if (args.T > uint(N) || args.split != uint(SPLIT)) return;      // refused in Rust (gemm_kernel); never half a result
     uint si = 0;
     while (si + 1 < args.nseg && tgq >= args.seg[si + 1].tile_start) si++;
     constant N2Seg & S = args.seg[si];
-    const uint rb = (tgq - S.tile_start) * DEC_M, K = S.K, T = args.T, ng = K / DEC_K;
+    const uint rb = (tgq - S.tile_start) * DEC_M, K = S.K, ng = K / DEC_K, g0 = sg * ng / SPLIT, g1 = (sg + 1) * ng / SPLIT;
     const uint r0 = rb + (((lane >> 1) & 3) | ((lane >> 4) << 2)), kb = (lane & 1) * 4 + ((lane >> 3) & 1) * 8;
     device const uchar * pay = W + (ulong(S.pay_hi) << 32 | S.pay_lo);
     device const half * sc = (device const half *) (W + (ulong(S.sc_hi) << 32 | S.sc_lo));
-    device half * xh = (device half *) (A + S.xh_off);
-    for (uint t0 = 0; t0 < T; t0 += N) {
-        const int nt = min(N, (int) (T - t0));
-        auto tX = tensor(xh + (ulong) t0 * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
-        N2_OP(N) mm;
-        auto rT = mm.template get_right_input_cooperative_tensor<half, half, float>();
-        auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(rT), float>();
-        N2Raw raw;
-        n2_rg_load<BITS>(pay, sc, ng, r0, 0, kb, raw);
-        for (uint g = 0; g < ng; g++) {
-            n2_rg_unpack<BITS>(raw, rT);
-            if (g + 1 < ng) n2_rg_load<BITS>(pay, sc, ng, r0, g + 1, kb, raw);
-            auto sx = tX.slice(g * DEC_K, 0);
-            mm.run(sx, rT, cT);
-        }
-        n2_store<N>(cT, S, W, A, my, t0, nt, rb, lane);
+    const int nt = (int) args.T;
+    auto tX = tensor((device half *) (A + S.xh_off), dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    N2_OP(N) mm;
+    auto rT = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(rT), float>();
+    N2Raw raw;
+    n2_rg_load<BITS>(pay, sc, ng, r0, g0, kb, raw);
+    for (uint g = g0; g < g1; g++) {
+        n2_rg_unpack<BITS>(raw, rT);
+        if (g + 1 < g1) n2_rg_load<BITS>(pay, sc, ng, r0, g + 1, kb, raw);
+        auto sx = tX.slice(g * DEC_K, 0);
+        mm.run(sx, rT, cT);
+    }
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(part[sg], dextents<int32_t, 2>(DEC_M, N));
+    cT.store(tP);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r4 = (tid % 4) * 4;
+    device const half4 * la = n2_up(W, S, rb + r4);
+    for (uint t = tid / 4; t < uint(nt); t += 8 * SPLIT) {
+        float4 v = 0.0f;
+        for (int i = 0; i < SPLIT; i++) v += *(threadgroup const float4 *) (part[i] + t * DEC_M + r4);
+        n2_out(v, S, la, A, t, rb + r4);
     }
 }
-#define N2_RG(BITS, N) template [[host_name("k_n2_gemm_rg" #BITS "_" #N)]] kernel void k_n2_gemm_rg<BITS, N>(device const uchar *, device float *, constant N2GemmArgs &, uint, ushort);
-N2_RG(4, 16) N2_RG(4, 32) N2_RG(5, 16) N2_RG(5, 32)
+#define N2_RG(BITS, N, S) template [[host_name("k_n2_gemm_rg" #BITS "_" #N "_" #S)]] kernel void k_n2_gemm_rg<BITS, N, S>(device const uchar *, device float *, constant N2GemmArgs &, uint, ushort, ushort, ushort);
+N2_RG(4, 16, 3) N2_RG(4, 32, 3) N2_RG(4, 16, 6) N2_RG(4, 32, 6) N2_RG(5, 16, 3) N2_RG(5, 32, 3)
 #endif // NO_MPP
