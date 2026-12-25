@@ -352,6 +352,12 @@ jobs:
           out=$(cargo test --locked --bins --release engine::packed::experts::tests::expert_kernels_multiply_by_the_words -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'expert_kernels_multiply_by_the_words: expected exactly 1 passed; 0 failed' >&2; exit 1; }
+      - name: every packed kernel builds
+        if: ${{ !cancelled() }}
+        run: |
+          out=$(cargo test --locked --bins --release engine::packed::tests::every_packed_kernel_builds -- --ignored --exact 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo 'every_packed_kernel_builds: expected exactly 1 passed; 0 failed' >&2; exit 1; }
       - name: LoopCD model and mixed-lane regressions
         if: ${{ !cancelled() }}
         run: tests/loopcd-gate.sh

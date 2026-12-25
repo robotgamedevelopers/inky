@@ -437,6 +437,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             ".github/workflows/nightly.yml",
             "engine::packed::experts::tests::expert_kernels_multiply_by_the_words",
         ),
+        (
+            "src/engine/packed/tests.rs",
+            "every_packed_kernel_builds",
+            ".github/workflows/nightly.yml",
+            "engine::packed::tests::every_packed_kernel_builds",
+        ),
         // run by hand: no CI runner holds the packed weights
         (
             "src/engine/packed/experts_tests.rs",
@@ -449,6 +455,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "a_packed_model_runs_whole_prompts_like_its_gguf",
             "tests/packed-model.sh",
             "engine::packed::tests::a_packed_model_runs_whole_prompts_like_its_gguf",
+        ),
+        (
+            "src/engine/packed/tests.rs",
+            "a_packed_model_follows_reference_outputs",
+            "tests/packed-model.sh",
+            "engine::packed::tests::a_packed_model_follows_reference_outputs",
         ),
         (
             "src/gguf/packed/tests.rs",

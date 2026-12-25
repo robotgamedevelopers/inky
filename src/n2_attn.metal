@@ -299,6 +299,7 @@ inline void n2_rg_unpack(thread const N2Raw & w, thread RT & rT) {
 
 // grid (T / N, row tiles of 16 over all segments), 32 * SPLIT threads: simdgroup i takes run i of the columns. A tensor multiply costs its
 // full N token rows whatever T is, so the smallest N that holds the tokens is used, and N = 64 repeats for longer prompts.
+// M5 Max, one looped layer with rotations and correction, us (Q8_0 rows): 24 tokens 72 (103), 48: 96 (119), 64: 113 (135).
 // One simdgroup per row block leaves a 40-core GPU half empty and waiting on long chains: M5 Max, 24 tokens, q k v og rel 48 us and
 // o 39 us unsplit, 37 us split by 3 and 15 us split by 6.
 template <uint BITS, int N, int SPLIT>

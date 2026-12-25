@@ -53,6 +53,18 @@ fn kl(p: &[f32], q: &[f32]) -> f64 {
     soft(p).iter().zip(soft(q)).filter(|(a, _)| **a > 1e-12).map(|(a, b)| a * (a / b.max(1e-300)).ln()).sum()
 }
 
+/// Every kernel a packed model dispatches exists and builds beside the engine's own shaders.
+#[test]
+#[ignore = "requires a Metal 4 GPU with MetalPerformancePrimitives"]
+fn every_packed_kernel_builds() {
+    let src = format!(
+        "#define KV8 1\n#define SIDE_F16 1\n{}\n{}\n{}",
+        include_str!("../../kernels.metal"), include_str!("../../prefill.metal"), shaders()
+    );
+    let names: Vec<&str> = kernel_names().chain(experts::KERNEL_NAMES.iter().copied()).chain(["k_n2_exp_relay"]).collect();
+    Gpu::new_with_lang(&src, &names, true);
+}
+
 /// Whole prompts against a GGUF holding the same weights unpacked, adding one packed part at a time. Until the last stage
 /// the rest is borrowed from that GGUF, so a difference belongs to the parts named. `INKY_PACKED_MODEL` is the packed
 /// file, `INKY_UNPACKED_GGUF` its conversion, made with the same `TRELLIS_GAIN`.
@@ -110,4 +122,32 @@ fn a_packed_model_runs_whole_prompts_like_its_gguf() {
         println!("packed {stage}: {n} positions, same top token at {same}, mean KL {:.6}, worst {worst:.6}", sum / f64::from(n));
         assert!(sum / f64::from(n) < 0.01 && same as f64 > 0.95 * f64::from(n), "{stage}");
     }
+}
+
+/// Greedy outputs of another runtime for the same weights, followed token by token. `INKY_REFERENCE_OUTPUTS` is a JSON
+/// list of `{id, prompt_ids, output_ids}`.
+#[test]
+#[ignore = "needs a packed weight file and reference outputs"]
+fn a_packed_model_follows_reference_outputs() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let list: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(var("INKY_REFERENCE_OUTPUTS")).unwrap()).unwrap();
+    let model = Engine::prepare_model(&var("INKY_PACKED_MODEL"), 4096, LaneStore::Contiguous).unwrap();
+    let eng = model.into_engine_mode(KvMode::Fp16, 4096).unwrap();
+    let tk = Tokenizer::load(&eng.g);
+    let ids = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<_>>();
+    let (mut n, mut same, mut whole) = (0, 0, 0);
+    let list = list.as_array().unwrap();
+    for r in list {
+        let (prompt, output) = (ids(&r["prompt_ids"]), ids(&r["output_ids"]));
+        let mut hits = 0;
+        walk(&eng, &prompt, output.len(), |i, l| {
+            hits += usize::from(top(l, tk.endoftext()) == output[i]);
+            output[i]
+        });
+        println!("{}: {hits} of {} tokens", r["id"], output.len());
+        (n, same, whole) = (n + output.len(), same + hits, whole + usize::from(hits == output.len()));
+    }
+    println!("{same} of {n} tokens ({:.2}%), {whole} of {} outputs whole", 100.0 * same as f64 / n as f64, list.len());
+    assert!(same as f64 > 0.985 * n as f64);
 }

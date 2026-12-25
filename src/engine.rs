@@ -4101,7 +4101,8 @@ impl Engine {
             .saturating_add(self.pb.length())
             .saturating_add(self.ctr.length())
             .saturating_add(self.act.borrow().length())
-            .saturating_add(self.lg_weak.borrow().as_ref().map_or(0, |b| b.length()));
+            .saturating_add(self.lg_weak.borrow().as_ref().map_or(0, |b| b.length()))
+            .saturating_add(self.packed_expert_bytes());
         buffers.max(self.gpu.current_allocated_size()) as u64
     }
     /// Pure worst-case per-lane GPU memory formula at `max_ctx`: full KV + sliding-window KV +

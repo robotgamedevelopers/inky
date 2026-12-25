@@ -97,6 +97,11 @@ impl Engine {
     /// A packed model has kernels for the batched path only. A session on it uses a paged lane, which decodes there.
     pub fn batched_only(&self) -> bool { self.packed.is_some() }
 
+    /// GPU memory of the experts' words, which a packed model holds beside its file.
+    pub(super) fn packed_expert_bytes(&self) -> usize {
+        self.packed.as_ref().and_then(|p| p.experts.as_ref()).map_or(0, PackedExperts::bytes)
+    }
+
     /// `gemm_h` / `gemm_h_dec` for a list holding packed projections. The plain segments keep their own kernels.
     pub(super) fn gemm_packed(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
         if segs[0].wtype == T_PK_VOCAB {
