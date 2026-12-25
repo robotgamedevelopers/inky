@@ -624,11 +624,19 @@ impl Engine {
         });
         let kv8 = KV8.load(std::sync::atomic::Ordering::Relaxed);
         let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed);
+        let kv_disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         let mode = crate::blocks::KvMode::from_flags(kv8, kv4).unwrap_or_else(|_| {
             eprintln!("[inky] --kv4 cannot be combined with --kv8");
             std::process::exit(2);
         });
         Self::prepare_model(path, max_ctx, store)
+            .and_then(|prepared| match (&prepared.g.packed, store) {
+                (Some(_), LaneStore::Contiguous) => {
+                    Err(invalid_model("this command decodes one stream at a time, which packed weights have no kernels for"))
+                }
+                (Some(_), _) if kv_disk => Err(invalid_model("--kv-disk does not work with packed weights")),
+                _ => Ok(prepared),
+            })
             .and_then(|prepared| prepared.into_engine_mode(mode, chunk))
             .unwrap_or_else(|err| {
                 eprintln!("[inky] could not load {path}: {err}");

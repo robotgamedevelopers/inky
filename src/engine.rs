@@ -12672,6 +12672,7 @@ impl<'a> Run<'a> {
         cx.e.end();
     }
     fn encode_step_cx(&self, cx: &mut Cx, stage_cb: Option<&CmdBuf>, pos: usize, logits: bool, argmax: bool) {
+        assert!(!self.batched_only(), "packed weights have no single-stream kernels: decode through encode_decode");
         self.flush_completed_sketch_updates();
         self.guided_logit_rows.set(0);
         let omega = self.loopcd_omega.get();

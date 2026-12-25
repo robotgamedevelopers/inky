@@ -71,6 +71,9 @@ fn correction(g: &Gguf, low: LowRank, r: Rotation, pb: &mut Pb) -> Correction {
 pub(super) fn is_packed_projection(s: &HSeg) -> bool { matches!(s.wtype, T_PK_A4 | T_PK_A5) }
 
 impl Engine {
+    /// A packed model has kernels for the batched path only. A session on it uses a paged lane, which decodes there.
+    pub fn batched_only(&self) -> bool { self.packed.is_some() }
+
     /// `gemm_h` / `gemm_h_dec` for a list holding packed projections. The plain segments keep their own kernels.
     pub(super) fn gemm_packed(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
         let proj = self.packed.as_ref().expect("a packed projection needs a packed model");
