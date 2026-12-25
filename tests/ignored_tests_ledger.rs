@@ -419,6 +419,13 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             ".github/workflows/nightly.yml",
             "engine::tests::tc_attn_cross_kernel_0ulp_m5",
         ),
+        // run by hand: no CI runner holds the packed weights
+        (
+            "src/gguf/packed/tests.rs",
+            "a_real_packed_file_prepares",
+            "tests/packed-model.sh",
+            "gguf::packed::tests::a_real_packed_file_prepares",
+        ),
         (
             "src/gguf.rs",
             "multi_layer_native_checkpoint_gguf_loads_nv4_gscale_and_mx8",

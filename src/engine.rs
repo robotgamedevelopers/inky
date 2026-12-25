@@ -6404,7 +6404,7 @@ impl Engine {
     }
 
     fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(matches!(w.ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q3_K | T_Q2_K | T_Q3_0));
+        debug_assert!(matches!(w.ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q3_K | T_Q2_K | T_Q3_0 | T_BF16));
         Seg {
             w_lo: w.off as u32,
             w_hi: (w.off >> 32) as u32,
@@ -6876,6 +6876,7 @@ impl Engine {
             xh_off: xh,
             out_off: out,
             ldo: w.rows,
+            wsrc: u32::from(w.ty == T_BF16),
             ..Default::default()
         }
     }
@@ -6906,6 +6907,7 @@ impl Engine {
             in_off,
             out_off,
             ldo: w.rows,
+            wsrc: u32::from(w.ty == T_BF16),
             ..Default::default()
         }
     }

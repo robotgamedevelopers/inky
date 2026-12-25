@@ -1,4 +1,5 @@
-//! Zero-copy GGUF reader: mmaps the file privately (`MAP_PRIVATE`) and parses metadata + the tensor table.
+//! Zero-copy model reader: mmaps the file privately (`MAP_PRIVATE`) and parses metadata + the tensor table.
+//! A GGUF is read here; a packed `FV51MAC1` weight file, chosen by its magic, in [`packed`].
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -6,7 +7,12 @@ use std::io::{self, ErrorKind};
 use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 
+#[allow(dead_code, reason = "the offsets are for the packed kernels, which are built on this reader")]
+pub mod packed;
+pub use packed::{T_PK_A4, T_PK_A5, T_PK_TRELLIS, T_PK_VOCAB};
+
 pub const T_F32: u32 = 0;
+pub const T_F16: u32 = 1;
 pub const T_Q5_0: u32 = 6;
 pub const T_Q8_0: u32 = 8;
 pub const T_Q2_K: u32 = 10;
@@ -67,6 +73,8 @@ pub struct Tensor {
     pub file_off: usize,
     pub row_bytes: usize,
     nbytes: usize,
+    /// Bytes built at load instead of mapped (transposed side matrices of a packed file); `file_off` is then unusable.
+    data: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Tensor {
@@ -84,7 +92,7 @@ impl Tensor {
         let row_bytes = row_blocks.checked_mul(block_bytes).ok_or_else(overflow)?;
         let nbytes = ne[1..].iter().try_fold(row_bytes, |n, &dim| n.checked_mul(dim))
             .ok_or_else(overflow)?;
-        Ok(Self { ne, ty, file_off, row_bytes, nbytes })
+        Ok(Self { ne, ty, file_off, row_bytes, nbytes, data: None })
     }
 
     fn locate(&mut self, name: &str, data_off: usize, align: usize, file_len: usize) -> io::Result<()> {
@@ -119,6 +127,8 @@ pub struct Gguf {
     file_len: usize,
     pub kv: HashMap<String, Value>,
     tensors: HashMap<String, Tensor>,
+    /// Side tables of a packed weight file; `None` for a GGUF.
+    pub packed: Option<Box<packed::Packed>>,
 }
 
 unsafe impl Send for Gguf {}
@@ -297,8 +307,18 @@ impl Gguf {
             return Err(io::Error::other("GGUF mapping returned a null address"));
         };
         // Own the mapping before parsing so it is unmapped on any error.
-        let mut g = Gguf { _file: Some(file), map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new() };
-        (g.kv, g.tensors) = parse_tables(g.data())?;
+        let mut g = Gguf { _file: Some(file), map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new(), packed: None };
+        if g.data().starts_with(packed::MAGIC) {
+            let (kv, tensors, tables) = packed::parse(g.data())?;
+            (g.kv, g.tensors, g.packed) = (kv, tensors, Some(Box::new(tables)));
+            let beside = std::path::Path::new(path).with_file_name("tokenizer.json");
+            let json = std::fs::read(&beside).map_err(|e| {
+                invalid_model(format_args!("packed weights need tokenizer.json in the same directory: {e}"))
+            })?;
+            g.kv.extend(packed::tokenizer(&json)?);
+        } else {
+            (g.kv, g.tensors) = parse_tables(g.data())?;
+        }
         Ok(g)
     }
 
@@ -333,7 +353,7 @@ impl Gguf {
                 return Err(err);
             }
         }
-        let mut g = Gguf { _file: None, map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new() };
+        let mut g = Gguf { _file: None, map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new(), packed: None };
         (g.kv, g.tensors) = parse_tables(g.data())?;
         Ok(g)
     }
@@ -376,8 +396,11 @@ impl Gguf {
         Ok(t)
     }
     pub fn opt(&self, name: &str) -> Option<&Tensor> { self.tensors.get(name) }
-    pub fn bytes(&self, t: &Tensor) -> &[u8] {
-        &self.data()[t.file_off..][..t.nbytes]
+    pub fn bytes<'a>(&'a self, t: &'a Tensor) -> &'a [u8] {
+        match &t.data {
+            Some(owned) => owned,
+            None => &self.data()[t.file_off..][..t.nbytes],
+        }
     }
 
     /// Fast, deterministic 64-bit identity fingerprint of this GGUF file (file size, header prefix,

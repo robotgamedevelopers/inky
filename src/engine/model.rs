@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Whether this build can run a packed weight file. Every dispatch of a `T_PK_*` weight needs its kernel first.
+const PACKED_KERNELS: bool = false;
+
 const MAX_PREFILL_CHUNK: usize = 4096;
 
 pub(super) fn configured_prefill_chunk(value: Result<String, std::env::VarError>, context: usize) -> Result<usize, &'static str> {
@@ -38,6 +41,10 @@ fn qw(g: &Gguf, name: &str, shape: &[usize], types: &[u32]) -> io::Result<QW> {
     let gs = if t.ty == T_NV4 {
         let gname = name.replace(".weight", ".gscale");
         g.tensor(&gname, &[NEXP], &[T_F32])?.file_off as u64
+    } else if crate::gguf::packed::is_packed(t.ty) && t.ty != T_PK_VOCAB {
+        let sname = name.replace(".weight", ".pkscale");
+        let sc = g.opt(&sname).ok_or_else(|| invalid_model(format_args!("missing tensor {sname}")))?;
+        sc.file_off as u64
     } else {
         0
     };
@@ -104,15 +111,30 @@ impl Pb {
     }
     /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
     fn bf16(&mut self, g: &Gguf, name: &str, shape: &[usize]) -> io::Result<u32> {
-        let t = g.tensor(name, shape, &[T_F32])?;
+        let t = g.tensor(name, shape, &[T_F32, T_F16])?;
         self.align();
         let off = self.data.len() as u32;
-        for &c in g.bytes(t).as_chunks::<4>().0 {
-            let u = u32::from_le_bytes(c);
+        let mut push = |u: u32| {
             let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
             self.data.extend_from_slice(&(r as u16).to_le_bytes());
+        };
+        if t.ty == T_F16 {
+            g.bytes(t).as_chunks::<2>().0.iter().for_each(|&c| push(crate::blocks::f16_bits_to_f32(u16::from_le_bytes(c)).to_bits()));
+        } else {
+            g.bytes(t).as_chunks::<4>().0.iter().for_each(|&c| push(u32::from_le_bytes(c)));
         }
         Ok(off)
+    }
+    /// A small matrix that a GGUF quantizes and a packed file keeps as floats. The float form goes into the parameter
+    /// buffer as BF16, which every matrix kernel already reads from there (`T_BF16`).
+    fn small(&mut self, g: &Gguf, name: &str, shape: &[usize; 2], types: &[u32]) -> io::Result<QW> {
+        if g.packed.is_none() { return qw(g, name, shape, types); }
+        let off = self.bf16(g, name, shape)?;
+        let row_bytes = (shape[0] * 2) as u32;
+        Ok(QW {
+            off: u64::from(off), row_bytes, ty: T_BF16, rows: shape[1] as u32, k: shape[0] as u32,
+            expert_bytes: u64::from(row_bytes) * shape[1] as u64, gs: 0,
+        })
     }
 }
 
@@ -149,6 +171,9 @@ impl PreparedModel {
     }
 
     pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
+        if self.g.packed.is_some() && !PACKED_KERNELS {
+            return Err(invalid_model("this build reads packed weights but has no kernels to run them yet"));
+        }
         let kv8 = mode == crate::blocks::KvMode::Kv8;
         let kv4 = mode == crate::blocks::KvMode::Kv4;
         let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
@@ -391,8 +416,8 @@ impl Engine {
         let n_vocab = validate_vocab(&g, g.uint(&a("vocab_size_unpadded"))?, N_VOCAB_PAD)?;
         let _ = crate::tokenizer::Tokenizer::try_load(&g)?;
         let embed_shape = [E, N_VOCAB_PAD];
-        let tok_embd = qw(&g, "token_embd.weight", &embed_shape, &[T_Q4_K, T_Q8_0])?;
-        let output = qw(&g, "output.weight", &embed_shape, &[T_Q6_K, T_Q8_0, T_Q4_K, T_Q3_K, T_Q2_K])?;
+        let tok_embd = qw(&g, "token_embd.weight", &embed_shape, &[T_Q4_K, T_Q8_0, T_PK_VOCAB])?;
+        let output = qw(&g, "output.weight", &embed_shape, &[T_Q6_K, T_Q8_0, T_Q4_K, T_Q3_K, T_Q2_K, T_PK_VOCAB])?;
 
         let eps = g.f(&a("attention.layer_norm_rms_epsilon"))?;
         let log_alpha = g.f(&a("attention.log_scale_alpha"))?;
@@ -425,19 +450,19 @@ impl Engine {
                         pb.f32(&g, &n("attn_v_inp_norm.weight"), &[E])? as i32,
                         pb.f32(&g, &n("attn_res_query.weight"), &[E, 3])? as i32,
                         3,
-                        Some(qw(&g, &n("attn_k_conv_proj.weight"), &[E, NKV * CONV_TAPS], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K])?),
-                        Some(qw(&g, &n("attn_v_conv_proj.weight"), &[E, NKV * CONV_TAPS], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K])?),
+                        Some(pb.small(&g, &n("attn_k_conv_proj.weight"), &[E, NKV * CONV_TAPS], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K])?),
+                        Some(pb.small(&g, &n("attn_v_conv_proj.weight"), &[E, NKV * CONV_TAPS], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K])?),
                     )
                 };
             layers.push(Layer {
                 swa,
-                wq: qw(&g, &n("attn_q.weight"), &[E, NH * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wgate: qw(&g, &n("attn_gate.weight"), &[E, NH * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wk: qw(&g, &n("attn_k.weight"), &[E, NKV * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wv: qw(&g, &n("attn_v.weight"), &[E, NKV * HD], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wo: qw(&g, &n("attn_output.weight"), &[NH * HD, E], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wrel: qw(&g, &n("attn_rel.weight"), &[E, NH * NREL], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
-                wsink: qw(&g, &n("attn_sink_proj.weight"), &[E, NH], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
+                wq: qw(&g, &n("attn_q.weight"), &[E, NH * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4])?,
+                wgate: qw(&g, &n("attn_gate.weight"), &[E, NH * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4])?,
+                wk: qw(&g, &n("attn_k.weight"), &[E, NKV * HD], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4, T_PK_A5])?,
+                wv: qw(&g, &n("attn_v.weight"), &[E, NKV * HD], &[T_Q4_K, T_Q6_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4, T_PK_A5])?,
+                wo: qw(&g, &n("attn_output.weight"), &[NH * HD, E], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4])?,
+                wrel: qw(&g, &n("attn_rel.weight"), &[E, NH * NREL], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K, T_PK_A4])?,
+                wsink: pb.small(&g, &n("attn_sink_proj.weight"), &[E, NH], &[T_Q4_K, T_Q8_0, T_Q3_K, T_Q2_K])?,
                 kconvp, vconvp,
                 attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, attn_res_query, n_attn_q,
                 ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight"), &[E])?,
@@ -451,8 +476,8 @@ impl Engine {
                 ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight"), &[CONV_TAPS, E])?,
                 router: pb.bf16(&g, &n("ffn_gate_inp.weight"), &[E, NEXP])?,
                 exp_bias: pb.f32(&g, &n("exp_probs_b.bias"), &[NEXP])?,
-                gu: qw(&g, &n("ffn_gate_up_exps.weight"), &[E, 2 * FF, NEXP], &[T_Q4_K, T_Q8_0, T_NV4, T_MX8, T_Q3_K, T_Q2_K, T_Q3_0])?,
-                dn: qw(&g, &n("ffn_down_exps.weight"), &[FF, E, NEXP], &[T_Q8_0, T_Q5_0, T_NV4, T_MX8, T_Q3_0])?,
+                gu: qw(&g, &n("ffn_gate_up_exps.weight"), &[E, 2 * FF, NEXP], &[T_Q4_K, T_Q8_0, T_NV4, T_MX8, T_Q3_K, T_Q2_K, T_Q3_0, T_PK_TRELLIS])?,
+                dn: qw(&g, &n("ffn_down_exps.weight"), &[FF, E, NEXP], &[T_Q8_0, T_Q5_0, T_NV4, T_MX8, T_Q3_0, T_PK_TRELLIS])?,
             });
         }
         let mut loops = Vec::new();
