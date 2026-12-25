@@ -33,6 +33,13 @@ fn a_token_has_one_head_row() {
 /// A trellis weight in table units, times its row scale: 1/32 and the format's 8/9.
 const UNIT: f32 = crate::gguf::packed::TRELLIS_GAIN / 32.0;
 
+#[test]
+fn a_table_the_kernels_cannot_negate_is_refused() {
+    assert!(std::panic::catch_unwind(|| folded_table(&[0x80; 4096])).is_err());
+    let t = folded_table(&(0..4096).map(|i| (i % 4) as u8).collect::<Vec<_>>());
+    assert_eq!((&t[..4], &t[4096..4100], &t[3 * 4096..][..4]), (&[0, 1, 2, 3][..], &[1, 2, 3, 0][..], &[3, 0, 1, 2][..]));
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u32 {

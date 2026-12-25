@@ -55,6 +55,7 @@ pub(super) struct Vocabulary { row_tok: u32, raw: u32, table: u32, head: Rot, em
 /// The codeword table with the rotation folded in: entry `r * 1024 + i` is table row `i` rotated by `r`.
 fn folded_table(lut: &[u8]) -> Vec<u8> {
     assert_eq!(lut.len(), 4096, "the codeword table has 1024 rows of 4 bytes");
+    assert!(!lut.contains(&0x80), "the kernels negate table bytes in place, and -128 has no negative");
     (0..4).flat_map(|r| (0..1024).flat_map(move |i| (0..4).map(move |j| lut[i * 4 + (j + r) % 4]))).collect()
 }
 
