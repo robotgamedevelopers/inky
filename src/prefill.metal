@@ -2935,7 +2935,7 @@ kernel void k_attn_h_blk(device const uchar * PB [[buffer(1)]], device float * A
 
 #define TC_ATT_ROWS 16u
 #define TC_ATT_AK   32u
-// KV8 `k_attn_tc_grp_dec` tile height: its `count <= DEC_GRP_MAX` (8) lanes of one head fit the smallest M
+// KV8 `k_attn_tc_grp_dec` tile height: the smallest M; a group's `3 * count <= 24` rows take up to three tiles
 #ifdef KV8
 #define TC_GRP_ROWS 8u
 #else
@@ -4487,6 +4487,12 @@ kernel void k_attn_tc_dec_solo(
 
 // Layer 3 multi-query shared-KV grouped (`count in 2..=8`) decode attention (96 threads = 3 SGs).
 // Shared splits are sealed interior splits (`!dry`), so FP16 reads `tK`/`tV` directly from device `BT` with zero KV staging.
+//
+// Query rows are (lane of the group, GQA head) pairs. FP16 and KV4 give each head a simdgroup. KV8 packs the `3 * count`
+// rows densely into 8-row tiles (`TC_GRP_ROWS`), one a simdgroup, and a simdgroup without rows leaves at once: 1 tile for
+// 2 lanes, 2 for 5, 3 for 8. Its threadgroup memory is 9 KiB: with the 24 KiB of the per-head shape a core held one
+// threadgroup at a time and waited on its loads, so 2 lanes cost nearly what 8 did. Every per-row step is the same and
+// `matmul2d` is row-slot invariant, so the partials are the same bits.
 kernel void k_attn_tc_grp_dec(
     device const uchar * PB [[buffer(1)]],
     device float * A [[buffer(2)]],
@@ -4508,8 +4514,21 @@ kernel void k_attn_tc_grp_dec(
     const uint gi = tgp.x, g = tgp.y;
     const bool is_swa = (a.swa & 1u) != 0u;
     device const DecAttnGroup & grp = ((device const DecAttnGroup *) (A + a.grp_off))[gi];
+#ifdef KV8
+#define GRP_ROWS TC_GRP_ROWS
+    static_assert(DEC_GRP_MAX * 3u <= 3u * GRP_ROWS, "a group's rows must fit three tiles");
+    const uint nq = grp.count * 3u, q0 = uint(sg) * GRP_ROWS;
+    if (q0 >= nq) return;
+    const uint m = min(nq - q0, GRP_ROWS);
+#define GRP_LANE(r) ((q0 + (r)) / 3u)
+#define GRP_HEAD(r) (g * 3u + (q0 + (r)) % 3u)
+#else
+#define GRP_ROWS TC_ATT_ROWS
     const uint m = grp.count;
     if (m == 0u) return;
+#define GRP_LANE(r) (r)
+#define GRP_HEAD(r) (g * 3u + uint(sg))
+#endif
     const uint abs_sp = grp.abs_sp;
     const uint split_start = abs_sp * a.kps;
     const uint split_end = split_start + a.kps;
@@ -4520,29 +4539,33 @@ kernel void k_attn_tc_grp_dec(
     device const ulong * BT = BT_ALL + (is_swa ? d0.bt_win_base : d0.bt_full_base);
     const ulong koff = ulong(a.pass_idx) * KV_PASS_BYTES + ulong(g) * KV_HEAD_BYTES;
     const ulong voff = koff + KV_PLANE_BYTES;
-    const uint h = g * 3u + uint(sg);
     device const float * relb = (device const float *) (PB + a.relbias_w);
 
-    threadgroup half4 q_sh4[3][TC_ATT_ROWS * (HD / 4)];
+    threadgroup half4 q_sh4[3][GRP_ROWS * (HD / 4)];
 #ifdef KV4
     threadgroup TcKvScore u_ks;
     threadgroup half * kv_sh = (threadgroup half *) u_ks.kv4;
     threadgroup float * ss_sg = u_ks.ss[sg];
 #else
-    threadgroup float ss[3][TC_ATT_ROWS * TC_ATT_AK];
+    threadgroup float ss[3][GRP_ROWS * TC_ATT_AK];
     threadgroup float * ss_sg = ss[sg];
 #endif
-    threadgroup float sp_h[3][TC_ATT_ROWS * TC_ATT_AK];
-    threadgroup float m_row[3][TC_ATT_ROWS];
-    threadgroup float l_row[3][TC_ATT_ROWS];
-    threadgroup float alpha_row[3][TC_ATT_ROWS];
+#ifdef KV8
+    // scores and weights share one array: a thread reads its score, then writes its weight in the same place
+    threadgroup float (&sp_h)[3][GRP_ROWS * TC_ATT_AK] = ss;
+#else
+    threadgroup float sp_h[3][GRP_ROWS * TC_ATT_AK];
+#endif
+    threadgroup float m_row[3][GRP_ROWS];
+    threadgroup float l_row[3][GRP_ROWS];
+    threadgroup float alpha_row[3][GRP_ROWS];
 
     uint pos_r[DEC_GRP_MAX], p_lo_r[DEC_GRP_MAX], p_hi_r[DEC_GRP_MAX];
     float sink_r[DEC_GRP_MAX];
     uint k_min_tg = ~0u, p_max_tg = 0u;
 
     for (uint r = 0u; r < m; ++r) {
-        const uint si = uint(grp.span_idx[r]);
+        const uint si = uint(grp.span_idx[GRP_LANE(r)]), h = GRP_HEAD(r);
         device const DecodeSpanDesc & d = descs[si];
         const uint pos = d.pos;
         const uint frs = is_swa ? 0u : d.full_recent_start;
@@ -4564,19 +4587,19 @@ kernel void k_attn_tc_grp_dec(
     }
     if (p_max_tg == 0u) return;
 
-    if (lane < TC_ATT_ROWS) {
+    if (lane < GRP_ROWS) {
         m_row[sg][lane] = -INFINITY;
         l_row[sg][lane] = 0.0f;
         alpha_row[sg][lane] = 0.0f;
     }
-    for (uint r = m; r < TC_ATT_ROWS; ++r) {
+    for (uint r = m; r < GRP_ROWS; ++r) {
         sp_h[sg][r * TC_ATT_AK + lane] = 0.0f;
         q_sh4[sg][r * (HD / 4) + lane] = half4(0.0h);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>((threadgroup half *) q_sh4[sg], dextents<int32_t, 2>(HD, (int) m), array<int, 2>({1, HD}));
-    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, TC_ATT_ROWS));
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss_sg, dextents<int32_t, 2>(TC_ATT_AK, GRP_ROWS));
     auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sp_h[sg], dextents<int32_t, 2>(TC_ATT_AK, (int) m), array<int, 2>({1, TC_ATT_AK}));
 
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -4651,7 +4674,7 @@ kernel void k_attn_tc_grp_dec(
                 float raw_qk = ss_sg[r * TC_ATT_AK + lane];
 #endif
                 if ((pos - kp) < EXT) {
-                    const uint si = uint(grp.span_idx[r]);
+                    const uint si = uint(grp.span_idx[GRP_LANE(r)]), h = GRP_HEAD(r);
                     device const float4 * rq = (device const float4 *) (A + a.rp_off + (si * NH + h) * NREL);
                     raw_qk += tc_relbias_dot(rq, relb, pos - kp);
                 }
@@ -4714,7 +4737,7 @@ kernel void k_attn_tc_grp_dec(
     }
 
     for (uint r = 0u; r < m; ++r) {
-        const uint si = uint(grp.span_idx[r]);
+        const uint si = uint(grp.span_idx[GRP_LANE(r)]), h = GRP_HEAD(r);
         device const DecodeSpanDesc & d = descs[si];
         const uint nsplit = is_swa ? d.swa_nsplit : d.full_nsplit;
         const uint frs = is_swa ? 0u : d.full_recent_start;
@@ -4732,7 +4755,7 @@ kernel void k_attn_tc_grp_dec(
         const auto ix = cO.get_multidimensional_index(i);
         const uint r = uint(ix[1]), d_col = uint(ix[0]);
         if (r < m) {
-            const uint si = uint(grp.span_idx[r]);
+            const uint si = uint(grp.span_idx[GRP_LANE(r)]), h = GRP_HEAD(r);
             device const DecodeSpanDesc & d = descs[si];
             const uint nsplit = is_swa ? d.swa_nsplit : d.full_nsplit;
             const uint frs = is_swa ? 0u : d.full_recent_start;
@@ -4744,6 +4767,9 @@ kernel void k_attn_tc_grp_dec(
         }
     }
 }
+#undef GRP_ROWS
+#undef GRP_LANE
+#undef GRP_HEAD
 
 // Sparse Top-K decode attention (`--sparse-topk` L2 & L3) using the identical `matmul2d` sub-tile math (96 threads = 3 SGs).
 kernel void k_attn_tc_sparse_dec(
