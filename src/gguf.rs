@@ -8,6 +8,7 @@ use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 
 #[allow(dead_code, reason = "the offsets are for the packed kernels, which are built on this reader")]
+#[path = "gguf/packed.rs"] // named, because the fuzz target includes this file by path
 pub mod packed;
 pub use packed::{T_PK_A4, T_PK_A5, T_PK_TRELLIS, T_PK_VOCAB};
 
@@ -308,21 +309,29 @@ impl Gguf {
         };
         // Own the mapping before parsing so it is unmapped on any error.
         let mut g = Gguf { _file: Some(file), map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new(), packed: None };
-        if g.data().starts_with(packed::MAGIC) {
-            let (kv, tensors, tables) = packed::parse(g.data())?;
-            (g.kv, g.tensors, g.packed) = (kv, tensors, Some(Box::new(tables)));
+        g.read_tables()?;
+        if g.packed.is_some() {
             let beside = std::path::Path::new(path).with_file_name("tokenizer.json");
             let json = std::fs::read(&beside).map_err(|e| {
                 invalid_model(format_args!("packed weights need tokenizer.json in the same directory: {e}"))
             })?;
             g.kv.extend(packed::tokenizer(&json)?);
-        } else {
-            (g.kv, g.tensors) = parse_tables(g.data())?;
         }
         Ok(g)
     }
 
-    /// Parse a GGUF image from an in-memory byte slice into a read-only anonymous mapping,
+    fn read_tables(&mut self) -> io::Result<()> {
+        if self.data().starts_with(packed::MAGIC) {
+            let (kv, tensors, tables) = packed::parse(self.data())?;
+            (self.kv, self.tensors, self.packed) = (kv, tensors, Some(Box::new(tables)));
+        } else {
+            (self.kv, self.tensors) = parse_tables(self.data())?;
+        }
+        Ok(())
+    }
+
+    /// Parse a model image (GGUF, or packed weights without their tokenizer) from a byte slice into a read-only
+    /// anonymous mapping,
     /// exercising the exact mapping and parser invariants without touching the filesystem or GPU.
     #[allow(dead_code)]
     pub fn open_bytes(bytes: &[u8]) -> io::Result<Gguf> {
@@ -354,7 +363,7 @@ impl Gguf {
             }
         }
         let mut g = Gguf { _file: None, map: map_ptr, map_len, file_len, kv: HashMap::new(), tensors: HashMap::new(), packed: None };
-        (g.kv, g.tensors) = parse_tables(g.data())?;
+        g.read_tables()?;
         Ok(g)
     }
 
@@ -402,6 +411,9 @@ impl Gguf {
             None => &self.data()[t.file_off..][..t.nbytes],
         }
     }
+
+    /// `len` mapped bytes at an offset the packed tables gave.
+    pub fn at(&self, off: u64, len: usize) -> &[u8] { &self.data()[off as usize..][..len] }
 
     /// Fast, deterministic 64-bit identity fingerprint of this GGUF file (file size, header prefix,
     /// and sorted tensor table metadata) used to reject incompatible persisted spill caches across restarts.

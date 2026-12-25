@@ -28,7 +28,9 @@ fn container_refuses_each_malformation_by_name() {
     assert!(refusal(parse(&broken)).contains("not valid JSON"));
     assert!(refusal(parse(&file(&json!({"format": "other", "entries": []}), 0))).contains("other"));
     assert!(refusal(parse(&file(&json!({"format": FORMAT}), 0))).contains("no entries"));
-    assert!(refusal(parse(&good)).contains("missing packed tensor"));
+    assert!(refusal(parse(&good)).contains("model_type"));
+    // the byte-slice entry point, which the fuzz target uses, reaches this parser too
+    assert!(super::super::Gguf::open_bytes(&good).err().unwrap().to_string().contains("model_type"));
 }
 
 fn table(entries: serde_json::Value) -> io::Result<Table> {
@@ -67,9 +69,67 @@ fn table_checks_size_alignment_bounds_overlap_and_names() {
     assert!(refusal(table(json!([e("a", 64, 68, "<f4", &[17]), e("b", 128, 8, "<f4", &[2])]))).contains("overlap"));
 }
 
-/// Every tensor of a real file with its true shape, laid end to end. No payload bytes exist.
-fn full_table() -> (Table, Vec<u8>) {
-    let mut list: Vec<(String, &str, Vec<usize>)> = Vec::new();
+/// A complete file: every tensor with its true shape, laid end to end. Only the small tables the reader looks into have
+/// bytes; no payload exists.
+struct Synthetic { list: Vec<(String, Entry)>, bytes: HashMap<usize, Vec<u8>>, zeros: Vec<u8>, end: usize }
+
+impl Synthetic {
+    fn new() -> Synthetic {
+        let (list, meta) = tensors();
+        let mut s = Synthetic { list: Vec::new(), bytes: HashMap::new(), zeros: vec![0; 1 << 20], end: 4 << 20 };
+        for (name, dtype, shape) in list {
+            let nbytes = shape.iter().product::<usize>() * dtype_size(&name, dtype).unwrap();
+            let words = |f: &dyn Fn(u32) -> u32| (0..nbytes as u32 / 4).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<u8>>();
+            let data = match name.as_str() {
+                n if n.ends_with("moe.meta") => Some(meta.clone()),
+                // every tier, and in each its last row
+                "embed.tier_of_tok" => Some((0..VOCAB).map(|t| (t % 4) as u8).collect()),
+                "embed.row_of_tok" => Some(words(&|t| [16383, 32767, 150_847, 57][t as usize % 4])),
+                "head.inv_perm" => Some(words(&|t| VOCAB as u32 - 1 - t)),
+                n if n.ends_with(".proj") || n.ends_with("static_weight") => Some(words(&|i| (i as f32).to_bits())),
+                _ => None,
+            };
+            if let Some(d) = data { s.bytes.insert(s.end, d); }
+            s.list.push((name, Entry { off: s.end, nbytes, dtype: dtype.into(), shape }));
+            s.end += nbytes.next_multiple_of(ALIGN);
+        }
+        s
+    }
+    fn off(&self, name: &str) -> u64 {
+        self.list.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no entry {name}")).1.off as u64
+    }
+    /// Overwrites one u32 (or the byte at `4 * word` of a byte table) of a small table.
+    fn poke(&mut self, name: &str, word: usize, v: u32) {
+        let off = self.off(name) as usize;
+        let b = self.bytes.get_mut(&off).unwrap();
+        if name == "embed.tier_of_tok" { b[word] = v as u8 } else { b[4 * word..][..4].copy_from_slice(&v.to_le_bytes()) }
+    }
+    fn table(&self) -> Table { Table { entries: self.list.iter().cloned().collect(), used: Default::default() } }
+    fn read(&self, e: &Entry) -> &[u8] {
+        self.bytes.get(&e.off).and_then(|b| b.get(..e.nbytes)).unwrap_or(&self.zeros[..e.nbytes.min(self.zeros.len())])
+    }
+    fn bind(&self, t: &Table) -> io::Result<(Tensors, Packed)> { super::bind(t, |e| self.read(e)) }
+    fn header(&self) -> serde_json::Value {
+        let entries: Vec<_> = self.list.iter().map(|(n, e)| {
+            json!({"name": n, "offset": e.off, "nbytes": e.nbytes, "dtype": e.dtype, "shape": e.shape})
+        }).collect();
+        json!({"format": FORMAT, "entries": entries, "config": {
+            "model_type": "inkling2_loop", "eos_token_id": 200_006, "text_config": {
+                "hidden_size": 2304, "num_hidden_layers": 24, "n_routed_experts": 128, "num_experts_per_tok": 8,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3}, "n_layers_per_attn_res_block": 6,
+                "sliding_window_size": 1024, "rel_extent": 1024, "vocab_size": 201_024, "unpadded_vocab_size": 200_058,
+                "rms_norm_eps": 1e-6, "log_scaling_alpha": 0.1, "log_scaling_n_floor": 8192, "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0, "route_scale": 8.0, "final_logit_softcapping": 30.0, "local_layer_ids": [0, 1],
+            }}})
+    }
+    fn parse(&self, header: &[u8]) -> io::Result<(HashMap<String, Value>, Tensors, Packed)> {
+        parse_header(header, self.end, |e| self.read(e))
+    }
+}
+
+type Declared = (String, &'static str, Vec<usize>);
+fn tensors() -> (Vec<Declared>, Vec<u8>) {
+    let mut list: Vec<Declared> = Vec::new();
     // rates cycle through 4..=8 on one side and back on the other, so both running offsets are exercised
     let mut meta = Vec::new();
     let mut at = [0usize; 2];
@@ -147,45 +207,27 @@ fn full_table() -> (Table, Vec<u8>) {
     ] {
         list.push((n.into(), d, s.to_vec()));
     }
-    let mut off = 4096;
-    let entries = list.into_iter().map(|(name, dtype, shape)| {
-        let nbytes = shape.iter().product::<usize>() * dtype_size(&name, dtype).unwrap();
-        let e = Entry { off, nbytes, dtype: dtype.into(), shape };
-        off += nbytes.next_multiple_of(ALIGN);
-        (name, e)
-    }).collect();
-    (Table { entries, used: Default::default() }, meta)
+    (list, meta)
 }
-
-/// The meta table for a meta entry; for any other small table, f32 cells holding their own index.
-fn bytes_of(meta: &'static [u8], cells: &'static [u8]) -> impl Fn(&Entry) -> &'static [u8] {
-    move |e| if e.dtype == "<u4" { meta } else { &cells[..e.nbytes] }
-}
-
-fn leaked(v: Vec<u8>) -> &'static [u8] { Box::leak(v.into_boxed_slice()) }
-fn cells() -> &'static [u8] { leaked((0..16 * 1024u32).flat_map(|i| (i as f32).to_le_bytes()).collect()) }
 
 #[test]
 fn a_complete_file_gives_the_engine_every_tensor() {
-    let (t, meta) = full_table();
-    let (tensors, packed) = bind(&t, bytes_of(leaked(meta), cells())).unwrap();
+    let f = Synthetic::new();
+    let (_, tensors, packed) = f.parse(f.header().to_string().as_bytes()).unwrap();
     let get = |n: &str| tensors.get(n).unwrap_or_else(|| panic!("no {n}"));
     assert_eq!(packed.layers.len(), 24);
-    // expert offsets are absolute and follow the rates
     let l = &packed.layers[7];
     assert_eq!((l.experts[1].gu_rate, l.experts[1].dn_rate), (5, 7));
     assert_eq!(l.experts[1].gu - l.experts[0].gu, (E * E / 4 * 4 / 8) as u64);
     assert_eq!(l.experts[2].dn - l.experts[1].dn, (E * FF / 4 * 7 / 8) as u64);
-    assert_eq!(l.experts[0].gu, t.entries["L07.moe.gu_pay"].off as u64);
-    // the low-rank correction exists in the loop only
-    assert!(packed.layers.iter().enumerate().all(|(i, p)| p.q_low_rank.is_some() == LOOP.contains(&i)));
     get("blk.7.attn_k.weight").check("k", &[E, KV], &[T_PK_A5]).unwrap();
     get("blk.5.attn_k.weight").check("k", &[E, KV], &[T_PK_A4]).unwrap();
     get("blk.0.ffn_down_exps.weight").check("dn", &[FF, E, NEXP], &[T_PK_TRELLIS]).unwrap();
+    get("output.weight").check("head", &[E, 200_058], &[T_PK_VOCAB]).unwrap();
     assert!(!tensors.contains_key("blk.0.attn_res_query.weight"));
     // slices of whole-model tensors land on their own row
-    assert_eq!(get("blk.3.exp_probs_b.bias").file_off, t.entries["router_bias"].off + 3 * NEXP * 4);
-    assert_eq!(get("blk.8.loop_msg_query.weight").file_off, t.entries["side.message_input.query"].off + 2 * 4 * E * 4);
+    assert_eq!(get("blk.3.exp_probs_b.bias").file_off as u64, f.off("router_bias") + 3 * 128 * 4);
+    assert_eq!(get("blk.8.loop_msg_query.weight").file_off as u64, f.off("side.message_input.query") + 2 * 4 * 2304 * 4);
     // a transposed matrix: engine cell [col][row] is file cell [row][col]
     let cell = |n: &str, i: usize| f32::from_le_bytes(get(n).data.as_ref().unwrap()[4 * i..][..4].try_into().unwrap());
     assert_eq!([0, 1, 16, 16 * 1023 + 15].map(|i| cell("blk.2.attn_rel_bias.weight", i)), [0.0, 1024.0, 1.0, 16383.0]);
@@ -193,38 +235,178 @@ fn a_complete_file_gives_the_engine_every_tensor() {
     assert_eq!([0, 1, 3, 4].map(|i| cell("blk.5.attn_k_conv.weight", i)), [3072.0, 2048.0, 0.0, 3073.0]);
 }
 
+/// Many tensors share a shape, so shapes alone would let two trade places. Every offset is held to its entry's name.
 #[test]
-fn a_damaged_expert_table_is_refused() {
-    let (t, meta) = full_table();
-    let with = |word: usize, v: u32| {
-        let mut m = meta.clone();
-        m[4 * word..][..4].copy_from_slice(&v.to_le_bytes());
-        refusal(bind(&t, bytes_of(leaked(m), cells())))
+fn every_offset_is_its_named_entry() {
+    let f = Synthetic::new();
+    let (tensors, p) = f.bind(&f.table()).unwrap();
+    let at = |n: &str| tensors[n].file_off as u64;
+    for (i, l) in p.layers.iter().enumerate() {
+        let e = |x: &str| f.off(&format!("L{i:02}.{x}"));
+        for (r, name, n, block) in
+            [(l.attn_in, "attn_in", 9, 256), (l.o_in, "o_in", 3, 1024), (l.gu_in, "gu", 9, 256), (l.dn_in, "dn", 9, 128)]
+        {
+            assert_eq!(r, Rotation { sg: e(&format!("sg.{name}")), q: e(&format!("Q.{name}")), n, block });
+        }
+        for (low, name) in [(l.q_low_rank, "q"), (l.o_low_rank, "o")] {
+            let want = LOOP.contains(&i).then(|| LowRank {
+                a: e(&format!("attn.{name}.eora_A")),
+                b: e(&format!("attn.{name}.eora_B")),
+            });
+            assert_eq!(low, want);
+        }
+        assert_eq!([l.meta, l.gu_pay, l.dn_pay, l.gu_scale, l.dn_scale],
+            ["moe.meta", "moe.gu_pay", "moe.dn_pay", "moe.gu_al", "moe.dn_al"].map(e));
+        assert_eq!((l.experts[0].gu, l.experts[0].dn), (l.gu_pay, l.dn_pay));
+        let blk = |x: &str| at(&format!("blk.{i}.{x}"));
+        for (ours, theirs) in
+            [("attn_q", "q"), ("attn_gate", "og"), ("attn_k", "k"), ("attn_v", "v"), ("attn_output", "o"), ("attn_rel", "rel")]
+        {
+            assert_eq!(blk(&format!("{ours}.weight")), e(&format!("attn.{theirs}.pay")));
+            assert_eq!(blk(&format!("{ours}.pkscale")), e(&format!("attn.{theirs}.sc")));
+        }
+        for (ours, theirs) in [("ffn_gate_up_exps", "gu"), ("ffn_down_exps", "dn")] {
+            assert_eq!(blk(&format!("{ours}.weight")), e(&format!("moe.{theirs}_pay")));
+            assert_eq!(blk(&format!("{ours}.pkscale")), e(&format!("moe.{theirs}_al")));
+        }
+        let s = |x: &str| f.off(&format!("side.layers.{i}.{x}"));
+        let mut plain = vec![
+            ("ffn_res_query.weight".to_owned(), s("mlp_input.query")),
+            ("ffn_norm.weight".into(), s("post_attention_layernorm.weight")),
+            ("attn_post_conv.weight".into(), s("post_attention_convolution.conv1d.weight")),
+            ("ffn_post_conv.weight".into(), s("post_mlp_convolution.conv1d.weight")),
+        ];
+        if i % 6 == 5 {
+            for c in ["q", "k", "v"] { plain.push((format!("attn_{c}_inp_norm.weight"), s(&format!("{c}_input_layernorm.weight")))); }
+            for c in ["k", "v"] {
+                plain.push((format!("attn_{c}_conv_proj.weight"), s(&format!("self_attn.{c}_proj.sconv.weight_proj.weight"))));
+            }
+        } else {
+            plain.push(("attn_norm.weight".into(), s("input_layernorm.weight")));
+            for c in ["k", "v"] {
+                plain.push((format!("attn_{c}_conv.weight"), s(&format!("self_attn.{c}_proj.sconv.conv1d.weight"))));
+            }
+        }
+        if LOOP.contains(&i) {
+            for (c, g) in [("q", "q"), ("k", "k"), ("v", "v"), ("ffn", "mlp")] {
+                for (x, y) in [("down", "down_proj"), ("gain", "message_gate_proj"), ("forget", "forget_gate_proj")] {
+                    plain.push((format!("loop_{c}_ctrl_{x}.weight"), s(&format!("{g}_message_gate.{y}.weight"))));
+                }
+            }
+        }
+        for (ours, want) in plain { assert_eq!(blk(&ours), want, "blk.{i}.{ours}"); }
+    }
+    let (m, h) = (&p.embed, &p.head);
+    assert_eq!([m.rot.sg, m.rot.q, m.tier_of_tok, m.row_of_tok, m.q4, m.q4_scale, m.q3, m.q3_scale, m.tail, m.tail_scale, m.raw],
+        ["sg", "Q", "tier_of_tok", "row_of_tok", "q4_q", "q4_sc", "q3_q", "q3_sc", "tail_p", "tail_al", "t0_w"]
+            .map(|x| f.off(&format!("embed.{x}"))));
+    assert_eq!([h.rot.sg, h.rot.q, h.t0, h.t1, h.t1_scale, h.t2, h.t2_scale, h.t3, h.t3_scale, h.inv_perm],
+        ["sg", "Q", "t0_w", "t1_pay", "t1_sc", "t2_pay", "t2_sc", "t3_pay", "t3_al", "inv_perm"]
+            .map(|x| f.off(&format!("head.{x}"))));
+    assert_eq!([p.expert_codebook.lut, p.expert_codebook.codebook, p.vocab_codebook.lut, p.vocab_codebook.codebook],
+        ["exp_lut_i8", "exp_cb128k", "vocab_lut_i8", "vocab_cb128k"].map(|x| f.off(x)));
+    for (ours, theirs) in [("token_embd_norm.weight", "side.embed_tokens.embed_norm.weight"),
+        ("output_norm.weight", "side.norm.weight"), ("output_res_query.weight", "side.final_input.query")]
+    {
+        assert_eq!(at(ours), f.off(theirs));
+    }
+}
+
+#[test]
+fn damaged_tables_are_refused() {
+    let with = |name: &str, word: usize, v: u32| {
+        let mut f = Synthetic::new();
+        f.poke(name, word, v);
+        refusal(f.bind(&f.table()))
     };
-    assert!(with(4, 9).contains("expert 0.1 has rate 9"));
-    assert!(with(4, 3).contains("expert 0.1 has rate 3"));
-    assert!(with(6, 1).contains("expert 0.1 starts at 1"));
-    assert!(with(4 * 127, 8).contains("gu_pay"), "the last rate must agree with the payload size");
+    assert!(with("L00.moe.meta", 4, 9).contains("expert 0.1 has rate 9"));
+    assert!(with("L00.moe.meta", 4, 3).contains("expert 0.1 has rate 3"));
+    assert!(with("L00.moe.meta", 6, 1).contains("expert 0.1 starts at 1"));
+    assert!(with("L00.moe.meta", 4 * 127, 8).contains("gu_pay"), "the last rate must agree with the payload size");
+    // token i is in tier i % 4 at that tier's last row
+    assert!(with("embed.tier_of_tok", 5, 4).contains("token 5 is in tier 4"));
+    for (tok, rows) in [(8, 16384), (5, 32768), (6, 150_848), (7, 58)] {
+        assert!(with("embed.row_of_tok", tok, rows).contains(&format!("token {tok} is row {rows}")));
+    }
+    assert!(with("head.inv_perm", 3, VOCAB as u32).contains("row 200058 of token 3"));
+    assert!(with("head.inv_perm", 3, VOCAB as u32 - 1).contains("used twice"));
+}
+
+#[test]
+fn a_vocabulary_of_another_size_is_refused() {
+    let f = Synthetic::new();
+    for n in [200_057, 200_059, 201_024] {
+        let mut h = f.header();
+        h["config"]["text_config"]["unpadded_vocab_size"] = json!(n);
+        assert!(refusal(f.parse(h.to_string().as_bytes())).contains("expected 200058"));
+    }
 }
 
 #[test]
 fn a_missing_extra_or_reshaped_tensor_is_refused() {
-    let (t, meta) = full_table();
-    let meta = leaked(meta);
-    let names: Vec<String> = t.entries.keys().cloned().collect();
-    let cells = cells();
-    for name in names {
-        let (mut t, _) = full_table();
-        let e = t.entries.remove(&name).unwrap();
-        let got = refusal(bind(&t, bytes_of(meta, cells)));
-        assert!(got.contains("missing packed tensor"), "{name}: {got}");
+    let f = Synthetic::new();
+    for (name, e) in &f.list {
+        let mut t = f.table();
+        t.entries.remove(name);
+        assert!(refusal(f.bind(&t)).contains("missing packed tensor"), "{name}");
         t.entries.insert(name.clone(), Entry { dtype: "<x".into(), ..e.clone() });
-        assert!(refusal(bind(&t, bytes_of(meta, cells))).contains(&name));
+        assert!(refusal(f.bind(&t)).contains(name.as_str()));
     }
-    let (mut t, _) = full_table();
+    let mut t = f.table();
     let extra = t.entries["router_bias"].clone();
     t.entries.insert("L24.surprise".into(), extra);
-    assert!(refusal(bind(&t, bytes_of(meta, cells))).contains("unexpected packed tensor L24.surprise"));
+    assert!(refusal(f.bind(&t)).contains("unexpected packed tensor L24.surprise"));
+}
+
+/// Damaged headers never panic, and whatever is still accepted stays inside the file.
+#[test]
+fn mutated_headers_never_panic() {
+    let f = Synthetic::new();
+    let seed = f.header();
+    let text = seed.to_string().into_bytes();
+    assert!(f.parse(&text).is_ok());
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize % n
+    };
+    let mut refused = 0;
+    const ROUNDS: usize = 600;
+    for i in 0..ROUNDS {
+        let mutated = if i % 2 == 0 {
+            // bytes: truncation, flips, deletions
+            let mut b = text.clone();
+            match i % 6 {
+                0 => b.truncate(rnd(b.len())),
+                2 => for _ in 0..3 { let at = rnd(b.len()); b[at] ^= 1 << rnd(8); },
+                _ => { let at = rnd(b.len() - 32); b.drain(at..at + 1 + rnd(31)); }
+            }
+            b
+        } else {
+            // valid JSON with one field of one entry, or of the configuration, replaced
+            let v = [json!(0), json!(-1), json!(64), json!(u64::MAX), json!(u64::MAX - 63), json!(f.end), json!(1e300),
+                json!(null), json!("<f4"), json!([]), json!([u64::MAX, 2]), json!([0]), json!({})][rnd(13)].clone();
+            let mut h = seed.clone();
+            if rnd(4) == 0 {
+                let c = h["config"]["text_config"].as_object_mut().unwrap();
+                let key = c.keys().nth(rnd(c.len())).unwrap().clone();
+                c.insert(key, v);
+            } else {
+                let e = rnd(f.list.len());
+                h["entries"][e][["name", "offset", "nbytes", "dtype", "shape"][rnd(5)]] = v;
+            }
+            h.to_string().into_bytes()
+        };
+        match f.parse(&mutated) {
+            Err(_) => refused += 1,
+            Ok((_, tensors, _)) => {
+                assert!(tensors.values().all(|t| t.data.is_some() || t.file_off + t.nbytes <= f.end));
+            }
+        }
+    }
+    assert!(refused > ROUNDS * 9 / 10, "only {refused} of {ROUNDS} refused");
 }
 
 #[test]
@@ -258,7 +440,7 @@ fn tokenizer_json_becomes_gguf_tokenizer_metadata() {
 #[ignore = "needs a packed weight file"]
 fn a_real_packed_file_prepares() {
     let path = std::env::var("INKY_PACKED_MODEL").expect("INKY_PACKED_MODEL");
-    let prepared = crate::engine::Engine::prepare_model(&path, 2048, crate::engine::LaneStore::Contiguous).unwrap();
+    let prepared = crate::engine::Engine::validate_model(&path, 2048, crate::engine::LaneStore::Contiguous).unwrap();
     let g = &prepared.g;
     assert!(g.packed.is_some());
     let Ok(reference) = std::env::var("INKY_REFERENCE_GGUF") else { return };
@@ -293,5 +475,10 @@ fn a_real_packed_file_prepares() {
         if cosine < 0.98 || !(0.9..1.1).contains(&gain) { bad.push(format!("{name}: cosine {cosine:.4}, gain {gain:.4}")); }
     }
     println!("{seen} plain tensors compared");
+    assert_eq!(seen, 478);
+    // these go to the GPU as BF16, which must lose nothing
+    for (name, t) in g.tensors.iter().filter(|(n, _)| n.contains("sink_proj") || n.contains("conv_proj")) {
+        assert!(g.bytes(t).as_chunks::<4>().0.iter().all(|c| c[..2] == [0, 0]), "{name} is not BF16");
+    }
     assert!(bad.is_empty(), "{} of {seen} differ:\n{}", bad.len(), bad.join("\n"));
 }

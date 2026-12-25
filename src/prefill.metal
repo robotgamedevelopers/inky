@@ -103,6 +103,13 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         for (int i = 0; i < 4; i++) o[i] = half4(char4(q[i])) * d;
         return;
     }
+#ifdef SIDE_F16
+    if (wtype == 1) {           // F16
+        device const packed_half4 * p = (device const packed_half4 *) ((device const half *) row + k0);
+        for (int i = 0; i < 4; i++) ((thread half4 *) out)[i] = half4(p[i]);
+        return;
+    }
+#endif
     if (wtype == 30) {          // BF16: the upper half of a float
         device const packed_ushort4 * p = (device const packed_ushort4 *) ((device const ushort *) row + k0);
         thread half4 * o = (thread half4 *) out;
@@ -2374,6 +2381,11 @@ kernel void k_gemm_bf16_dec(device const uchar * W [[buffer(0)]], device const u
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).
 // Every thread owns matching gain and forget accumulators, so raw = u - tanh(F.g)*u + tanh(G.g)*m is formed in registers and
 // written once; the gain / forget pre-activations never touch memory. grid (T/128, njobs * E/32), 256 threads.
+#ifdef SIDE_F16                 // a packed model's controller and router matrices
+#define SIDE_TYPE 1
+#else
+#define SIDE_TYPE 30
+#endif
 struct CtrlGfJob { uint gain_w, forget_w, gh_off, u_off, m_off, raw_off, pad0, pad1; };
 struct CtrlGfArgs { uint T, njobs, pad0, pad1; CtrlGfJob job[4]; };
 kernel void k_ctrl_gf(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlGfArgs & a [[buffer(5)]],
@@ -2392,9 +2404,9 @@ kernel void k_ctrl_gf(device const uchar * PB [[buffer(1)]], device float * A [[
     device const uchar * wrow = PB + (rr < 32 ? J.gain_w : J.forget_w) + (cb * 32 + (rr & 31)) * 128;
     if (tid < 128) {
         half wv[16];
-        deq16(wrow, 30, wkk, wv);
+        deq16(wrow, SIDE_TYPE, wkk, wv);
         for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = ((thread half4 *) wv)[i];
-        deq16(wrow, 30, 32 + wkk, wv);
+        deq16(wrow, SIDE_TYPE, 32 + wkk, wv);
         for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[1] + widx))[i] = ((thread half4 *) wv)[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

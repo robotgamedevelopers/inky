@@ -1,11 +1,19 @@
 #!/bin/sh
-# Checks the packed weight reader against a real file: every tensor binds, and its tokenizer, settings and unquantized
-# tensors match an Inkling 2 Mini GGUF. Run it by hand after changing src/gguf/packed.rs. The weights have their own
-# licence, so no CI runner holds them. tokenizer.json must sit beside the packed file.
-#   tests/packed-model.sh packed.weights inkling.gguf
+# Checks a real packed weight file. Run it by hand after changing src/gguf/packed.rs or src/engine/packed.rs: the weights
+# have their own licence, so no CI runner holds them. tokenizer.json must sit beside the packed file.
+#   tests/packed-model.sh packed.weights inkling.gguf              every tensor binds; the tokenizer, settings and
+#                                                                  unquantized tensors match an Inkling 2 Mini GGUF
+#   tests/packed-model.sh packed.weights inkling.gguf unpacked.gguf   also: whole prompts through packed attention
+#                                                                  against the same weights converted to a GGUF (M5)
 set -eu
-[ $# -eq 2 ] && [ -f "$1" ] && [ -f "$2" ] || { echo "usage: $0 packed.weights inkling.gguf" >&2; exit 2; }
-out=$(INKY_PACKED_MODEL=$1 INKY_REFERENCE_GGUF=$2 cargo test --locked --release --bin inky \
-    gguf::packed::tests::a_real_packed_file_prepares -- --ignored --exact --nocapture 2>&1) || { printf '%s\n' "$out"; exit 1; }
-printf '%s\n' "$out"
-printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo "expected 1 passed; 0 failed" >&2; exit 1; }
+[ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: $0 packed.weights inkling.gguf [unpacked.gguf]" >&2; exit 2; }
+for f in "$@"; do [ -f "$f" ] || { echo "no file $f" >&2; exit 2; }; done
+check() {
+    out=$(INKY_PACKED_MODEL=$packed INKY_REFERENCE_GGUF=$reference INKY_UNPACKED_GGUF=$unpacked cargo test --locked --release \
+        --bin inky "$1" -- --ignored --exact --nocapture 2>&1) || { printf '%s\n' "$out"; exit 1; }
+    printf '%s\n' "$out"
+    printf '%s\n' "$out" | grep -Eq '^test result: ok\. 1 passed; 0 failed;' || { echo "expected 1 passed; 0 failed" >&2; exit 1; }
+}
+packed=$1 reference=$2 unpacked=${3:-}
+check gguf::packed::tests::a_real_packed_file_prepares
+[ -z "$unpacked" ] || check engine::packed::tests::packed_attention_runs_whole_prompts_like_its_gguf

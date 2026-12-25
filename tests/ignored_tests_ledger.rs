@@ -421,6 +421,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         // run by hand: no CI runner holds the packed weights
         (
+            "src/engine/packed/tests.rs",
+            "packed_attention_runs_whole_prompts_like_its_gguf",
+            "tests/packed-model.sh",
+            "engine::packed::tests::packed_attention_runs_whole_prompts_like_its_gguf",
+        ),
+        (
             "src/gguf/packed/tests.rs",
             "a_real_packed_file_prepares",
             "tests/packed-model.sh",

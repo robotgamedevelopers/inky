@@ -5,6 +5,13 @@ use super::*;
 /// Whether this build can run a packed weight file. Every dispatch of a `T_PK_*` weight needs its kernel first.
 const PACKED_KERNELS: bool = false;
 
+fn check_runnable(packed: bool) -> io::Result<()> {
+    if packed && !PACKED_KERNELS {
+        return Err(invalid_model("this build reads packed weights but has no kernels to run them yet"));
+    }
+    Ok(())
+}
+
 const MAX_PREFILL_CHUNK: usize = 4096;
 
 pub(super) fn configured_prefill_chunk(value: Result<String, std::env::VarError>, context: usize) -> Result<usize, &'static str> {
@@ -99,8 +106,15 @@ pub struct Layer {
 
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
 
-struct Pb { data: Vec<u8> }
+pub(super) struct Pb { data: Vec<u8> }
 impl Pb {
+    /// Appends `bytes` at the next 256-byte boundary and returns their byte offset.
+    pub(super) fn raw(&mut self, bytes: &[u8]) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        self.data.extend_from_slice(bytes);
+        off
+    }
     fn align(&mut self) { while !self.data.len().is_multiple_of(256) { self.data.push(0); } }
     fn f32(&mut self, g: &Gguf, name: &str, shape: &[usize]) -> io::Result<u32> {
         let t = g.tensor(name, shape, &[T_F32])?;
@@ -111,22 +125,25 @@ impl Pb {
     }
     /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
     fn bf16(&mut self, g: &Gguf, name: &str, shape: &[usize]) -> io::Result<u32> {
-        let t = g.tensor(name, shape, &[T_F32, T_F16])?;
+        let t = g.tensor(name, shape, &[T_F32])?;
         self.align();
         let off = self.data.len() as u32;
-        let mut push = |u: u32| {
+        for &c in g.bytes(t).as_chunks::<4>().0 {
+            let u = u32::from_le_bytes(c);
             let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
             self.data.extend_from_slice(&(r as u16).to_le_bytes());
-        };
-        if t.ty == T_F16 {
-            g.bytes(t).as_chunks::<2>().0.iter().for_each(|&c| push(crate::blocks::f16_bits_to_f32(u16::from_le_bytes(c)).to_bits()));
-        } else {
-            g.bytes(t).as_chunks::<4>().0.iter().for_each(|&c| push(u32::from_le_bytes(c)));
         }
         Ok(off)
     }
+    /// The router and loop-controller matrices, 16 bits a weight in the engine's `side_type`: BF16 from a GGUF's f32. A
+    /// packed file has them as f16, and some were retrained there, so BF16 would round them; they are kept as they are.
+    fn half(&mut self, g: &Gguf, name: &str, shape: &[usize]) -> io::Result<u32> {
+        if g.packed.is_none() { return self.bf16(g, name, shape); }
+        Ok(self.raw(g.bytes(g.tensor(name, shape, &[T_F16])?)))
+    }
     /// A small matrix that a GGUF quantizes and a packed file keeps as floats. The float form goes into the parameter
-    /// buffer as BF16, which every matrix kernel already reads from there (`T_BF16`).
+    /// buffer as BF16, which every matrix kernel already reads from there (`T_BF16`). The shipped ones are BF16 values,
+    /// so nothing is lost (`tests/packed-model.sh` checks it).
     fn small(&mut self, g: &Gguf, name: &str, shape: &[usize; 2], types: &[u32]) -> io::Result<QW> {
         if g.packed.is_none() { return qw(g, name, shape, types); }
         let off = self.bf16(g, name, shape)?;
@@ -161,9 +178,55 @@ pub struct PreparedModel {
     wscale: f32,
     softcap: f32,
     slot_kind: Vec<(bool, usize)>,
+    #[cfg(test)]
+    lender: Option<Gguf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF of one tensor, `t`, of eight weights.
+    fn one_tensor(ty: u32, data: &[u8]) -> Gguf {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        crate::gguf::test_builder::push_str(&mut b, "t");
+        b.extend(1u32.to_le_bytes());
+        b.extend(8u64.to_le_bytes());
+        b.extend(ty.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32), 0);
+        b.extend(data);
+        Gguf::open_bytes(&b).unwrap()
+    }
+
+    #[test]
+    fn an_f16_side_matrix_in_a_gguf_is_refused_not_rounded() {
+        let mut pb = Pb { data: Vec::new() };
+        assert!(pb.half(&one_tensor(T_F32, &[0; 32]), "t", &[8]).is_ok());
+        assert!(pb.half(&one_tensor(T_F16, &[0; 16]), "t", &[8]).is_err());
+    }
+
+    #[test]
+    fn a_packed_file_is_refused_until_its_kernels_exist() {
+        assert_eq!(check_runnable(true).is_ok(), PACKED_KERNELS);
+        assert!(check_runnable(false).is_ok());
+    }
 }
 
 impl PreparedModel {
+    /// Takes the experts, embedding and head of an ordinary model of the same architecture, so the packed attention path
+    /// runs whole prompts without the packed expert and vocabulary kernels.
+    #[cfg(test)]
+    pub fn borrow_experts_and_vocabulary(mut self, from: PreparedModel) -> PreparedModel {
+        for (l, f) in self.layers.iter_mut().zip(&from.layers) { (l.gu, l.dn) = (f.gu, f.dn); }
+        (self.tok_embd, self.output) = (from.tok_embd, from.output);
+        self.lender = Some(from.g);
+        self
+    }
+
     #[cfg(test)]
     pub fn into_engine(self, kv8: bool, chunk: usize) -> io::Result<Engine> {
         let mode = if kv8 { crate::blocks::KvMode::Kv8 } else { crate::blocks::KvMode::Fp16 };
@@ -171,9 +234,8 @@ impl PreparedModel {
     }
 
     pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
-        if self.g.packed.is_some() && !PACKED_KERNELS {
-            return Err(invalid_model("this build reads packed weights but has no kernels to run them yet"));
-        }
+        #[cfg(test)]
+        check_runnable(self.g.packed.is_some() && self.lender.is_none())?;
         let kv8 = mode == crate::blocks::KvMode::Kv8;
         let kv4 = mode == crate::blocks::KvMode::Kv4;
         let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
@@ -183,6 +245,8 @@ impl PreparedModel {
             DISABLE_MPP.load(std::sync::atomic::Ordering::Relaxed),
             tuning.use_mpp,
         );
+        let projections =
+            self.g.packed.as_ref().map(|p| super::packed::PackedProjections::build(&self.g, p, &self.layers, &mut self.pb));
         self.pb.data.extend(std::iter::repeat_n(0u8, 128 * NREL * 4)); // k_attn_h reads up to 95 rows past a relative-bias table
         let k_dc_rot_off = if kv4 {
             let align = (256 - (self.pb.data.len() % 256)) % 256;
@@ -217,13 +281,14 @@ impl PreparedModel {
             String::new()
         };
         let src = format!(
-            "{}{}{}\n{}\n{}\n{}",
-            kv_header,
+            "{}{}{}\n{}\n{}\n{}\n{}",
+            if projections.is_some() { format!("#define SIDE_F16 1\n{kv_header}") } else { kv_header },
             if !use_mpp { "#define NO_MPP 1\n" } else { "" },
             include_str!("../kernels.metal"),
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal"),
-            include_str!("../lora.metal")
+            include_str!("../lora.metal"),
+            if projections.is_some() { include_str!("../n2_attn.metal") } else { "" }
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -233,6 +298,15 @@ impl PreparedModel {
         }
         let w = gpu.buffer_nocopy(self.g.ptr(), self.g.map_len());
         let pbuf = gpu.buffer_with(&self.pb.data);
+        if projections.is_some() && !use_mpp {
+            return Err(invalid_model("packed weights need the tensor kernels of an M5 or later"));
+        }
+        let packed = projections.map(|proj| {
+            for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
+            super::packed::PackedRun { low_rank: gpu.buffer_with(proj.low_rank_bytes()), proj }
+        });
+        #[cfg(test)]
+        let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
         let lora = {
             use crate::lora::Proj;
             let layers = &self.layers;
@@ -281,6 +355,9 @@ impl PreparedModel {
         let mut eng = Engine {
             eps: self.eps, log_alpha: self.log_alpha, log_floor: self.log_floor,
             situ_beta: self.situ_beta, situ_lbeta: self.situ_lbeta, wscale: self.wscale, softcap: self.softcap,
+            packed,
+            #[cfg(test)]
+            lender,
             g: self.g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act),
             slot_kind: self.slot_kind, qcap: RefCell::new(None), ctr, layers: self.layers, loops: self.loops,
             tok_embd: self.tok_embd, tok_norm: self.tok_norm, output: self.output,
@@ -365,6 +442,9 @@ impl PreparedModel {
             eprintln!("[inky] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
         }
         eng.hgemm = eff_hgemm;
+        if eng.packed.is_some() && !eff_hgemm {
+            return Err(invalid_model("packed weights need the tensor kernels, which this GPU or an option turns off"));
+        }
         if eng.hgemm {
             // build the prefill MoE kernels of this model's expert formats now, not in the first prefill
             for l in &eng.layers {
@@ -389,6 +469,13 @@ impl Engine {
     /// `LaneStore::Contiguous` admits at most `MAX_CONTIGUOUS_CONTEXT`; `LaneStore::Pooled` admits up to
     /// `MAX_POOLED_CONTEXT`, and above `MAX_CONTIGUOUS_CONTEXT` the engine refuses `Lane::new`.
     pub fn prepare_model(path: &str, max_ctx: usize, store: LaneStore) -> io::Result<PreparedModel> {
+        let prepared = Self::validate_model(path, max_ctx, store)?;
+        check_runnable(prepared.g.packed.is_some())?;
+        Ok(prepared)
+    }
+
+    /// [`Engine::prepare_model`] for a file this build may not be able to run.
+    pub(crate) fn validate_model(path: &str, max_ctx: usize, store: LaneStore) -> io::Result<PreparedModel> {
         check_load_context(max_ctx, store)?;
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path)?;
@@ -415,7 +502,7 @@ impl Engine {
 
         let n_vocab = validate_vocab(&g, g.uint(&a("vocab_size_unpadded"))?, N_VOCAB_PAD)?;
         let _ = crate::tokenizer::Tokenizer::try_load(&g)?;
-        let embed_shape = [E, N_VOCAB_PAD];
+        let embed_shape = [E, if g.packed.is_some() { crate::gguf::packed::VOCAB } else { N_VOCAB_PAD }];
         let tok_embd = qw(&g, "token_embd.weight", &embed_shape, &[T_Q4_K, T_Q8_0, T_PK_VOCAB])?;
         let output = qw(&g, "output.weight", &embed_shape, &[T_Q6_K, T_Q8_0, T_Q4_K, T_Q3_K, T_Q2_K, T_PK_VOCAB])?;
 
@@ -474,7 +561,7 @@ impl Engine {
                 v_conv: pb.f32(&g, &n("attn_v_conv.weight"), &[CONV_TAPS, NKV * HD])?,
                 attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight"), &[CONV_TAPS, E])?,
                 ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight"), &[CONV_TAPS, E])?,
-                router: pb.bf16(&g, &n("ffn_gate_inp.weight"), &[E, NEXP])?,
+                router: pb.half(&g, &n("ffn_gate_inp.weight"), &[E, NEXP])?,
                 exp_bias: pb.f32(&g, &n("exp_probs_b.bias"), &[NEXP])?,
                 gu: qw(&g, &n("ffn_gate_up_exps.weight"), &[E, 2 * FF, NEXP], &[T_Q4_K, T_Q8_0, T_NV4, T_MX8, T_Q3_K, T_Q2_K, T_Q3_0, T_PK_TRELLIS])?,
                 dn: qw(&g, &n("ffn_down_exps.weight"), &[FF, E, NEXP], &[T_Q8_0, T_Q5_0, T_NV4, T_MX8, T_Q3_0, T_PK_TRELLIS])?,
@@ -488,9 +575,9 @@ impl Engine {
                 down: [0; 4], gain: [0; 4], forget: [0; 4],
             };
             for (c, name) in ["q", "k", "v", "ffn"].into_iter().enumerate() {
-                lw.down[c] = pb.bf16(&g, &n(&format!("loop_{name}_ctrl_down.weight")), &[2 * E, CTRL_RANK])?;
-                lw.gain[c] = pb.bf16(&g, &n(&format!("loop_{name}_ctrl_gain.weight")), &[CTRL_RANK, E])?;
-                lw.forget[c] = pb.bf16(&g, &n(&format!("loop_{name}_ctrl_forget.weight")), &[CTRL_RANK, E])?;
+                lw.down[c] = pb.half(&g, &n(&format!("loop_{name}_ctrl_down.weight")), &[2 * E, CTRL_RANK])?;
+                lw.gain[c] = pb.half(&g, &n(&format!("loop_{name}_ctrl_gain.weight")), &[CTRL_RANK, E])?;
+                lw.forget[c] = pb.half(&g, &n(&format!("loop_{name}_ctrl_forget.weight")), &[CTRL_RANK, E])?;
             }
             loops.push(lw);
         }
@@ -513,6 +600,8 @@ impl Engine {
         Ok(PreparedModel {
             path: path.to_owned(), max_ctx, t0, g, pb, layers, loops, tok_embd, tok_norm, output, output_norm,
             output_res_query, n_vocab, eps, log_alpha, log_floor, situ_beta, situ_lbeta, wscale, softcap, slot_kind,
+            #[cfg(test)]
+            lender: None,
         })
     }
 }

@@ -368,6 +368,10 @@ impl Enc {
         self.e.borrow().dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: grid.0, height: grid.1, depth: grid.2 }, MTLSize { width: tg, height: 1, depth: 1 });
     }
+    /// Threadgroup memory for a kernel that takes it as an argument.
+    #[inline] pub fn threadgroup_memory(&self, len: usize, idx: usize) {
+        unsafe { self.e.borrow().setThreadgroupMemoryLength_atIndex(len.next_multiple_of(16), idx); }
+    }
     /// grid size read on the GPU from 3 uint32 at `off` bytes into `b` (written by an earlier kernel of the same encoder)
     #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

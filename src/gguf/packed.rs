@@ -37,8 +37,8 @@ const LOOP: std::ops::Range<usize> = 6..18;
 const O_IN: usize = 3072;
 const KV: usize = 1024;
 const REL: usize = 384;
-const VOCAB: usize = 200_058;
-const VOCAB_PAD: usize = 201_024;
+/// Rows of the embedding and the head. A GGUF pads both to 201,024; this file holds the real tokens only.
+pub const VOCAB: usize = 200_058;
 
 /// Input rotation: signs, then an orthonormal Hadamard over each of `n` blocks of `block`, then `q` (`n` x `n`, row
 /// major) across blocks. Both are f32 at absolute file offsets.
@@ -377,6 +377,30 @@ impl<'a, 'b, R: Fn(&Entry) -> &'b [u8]> Builder<'a, R> {
     }
 }
 
+/// The kernels index with these tables unchecked: every token's tier and row must exist, and the head's row order must
+/// be a permutation.
+fn check_vocabulary(tier: &[u8], row: &[u8], inv_perm: &[u8]) -> io::Result<()> {
+    const ROWS: [u32; 4] = [16384, 32768, 150_848, 58];
+    let word = |&b: &[u8; 4]| u32::from_le_bytes(b);
+    for (tok, (&t, r)) in tier.iter().zip(row.as_chunks::<4>().0.iter().map(word)).enumerate() {
+        match ROWS.get(usize::from(t)) {
+            None => return Err(invalid_model(format_args!("packed embedding: token {tok} is in tier {t}, expected 0 to 3"))),
+            Some(&n) if r >= n => {
+                return Err(invalid_model(format_args!("packed embedding: token {tok} is row {r} of tier {t}, which has {n}")))
+            }
+            _ => {}
+        }
+    }
+    let mut taken = vec![false; VOCAB];
+    for (tok, r) in inv_perm.as_chunks::<4>().0.iter().map(word).enumerate() {
+        match taken.get_mut(r as usize) {
+            Some(seen) if !*seen => *seen = true,
+            _ => return Err(invalid_model(format_args!("packed head: row {r} of token {tok} is out of range or used twice"))),
+        }
+    }
+    Ok(())
+}
+
 fn rotation(t: &Table, prefix: &str, which: &str, n: usize, block: usize) -> io::Result<Rotation> {
     t.rotation(prefix, &format!(".{which}"), n, block)
 }
@@ -422,6 +446,8 @@ fn bind<'b>(t: &Table, read: impl Fn(&Entry) -> &'b [u8]) -> io::Result<(Tensors
         t3_scale: t.at("head.t3_al", "<f2", &[101_696])?,
         inv_perm: t.at("head.inv_perm", "<u4", &[VOCAB])?,
     };
+    let small = |name: &str| (b.read)(&t.entries[name]);
+    check_vocabulary(small("embed.tier_of_tok"), small("embed.row_of_tok"), small("head.inv_perm"))?;
     let codebook = |p: &str| -> io::Result<Codebook> {
         Ok(Codebook {
             lut: t.at(&format!("{p}_lut_i8"), "|i1", &[1024, 4])?,
@@ -430,7 +456,7 @@ fn bind<'b>(t: &Table, read: impl Fn(&Entry) -> &'b [u8]) -> io::Result<(Tensors
     };
     let packed = Packed { layers, embed, head, expert_codebook: codebook("exp")?, vocab_codebook: codebook("vocab")? };
     for (name, from) in [("token_embd.weight", "embed.q4_q"), ("output.weight", "head.t1_pay")] {
-        b.out.insert(name.into(), mapped(vec![E, VOCAB_PAD], T_PK_VOCAB, &t.entries[from], 0));
+        b.out.insert(name.into(), mapped(vec![E, VOCAB], T_PK_VOCAB, &t.entries[from], 0));
     }
     t.all_used()?;
     Ok((b.out, packed))
@@ -452,6 +478,9 @@ fn metadata(header: &serde_json::Value) -> io::Result<HashMap<String, Value>> {
         ("vocab_size", &c["vocab_size"]), ("vocab_size_unpadded", &c["unpadded_vocab_size"]),
     ] {
         kv.insert(a(key), Value::U(json_size(v, format_args!("config value for {key}"))? as u64));
+    }
+    if c["unpadded_vocab_size"].as_u64() != Some(VOCAB as u64) {
+        return Err(invalid_model(format_args!("packed vocabulary is {}, expected {VOCAB}", c["unpadded_vocab_size"])));
     }
     for (key, v) in [
         ("attention.layer_norm_rms_epsilon", &c["rms_norm_eps"]), ("attention.log_scale_alpha", &c["log_scaling_alpha"]),
@@ -517,16 +546,27 @@ pub(super) fn parse(data: &[u8]) -> io::Result<(HashMap<String, Value>, Tensors,
     let (len, rest) = rest.split_first_chunk::<8>().ok_or_else(|| invalid_model("truncated packed header"))?;
     let json = usize::try_from(u64::from_le_bytes(*len)).ok().and_then(|n| rest.get(..n))
         .ok_or_else(|| invalid_model("packed header extends beyond the file"))?;
+    parse_header(json, data.len(), |e| &data[e.off..][..e.nbytes])
+}
+
+/// Everything after the framing. `read` gives the bytes of a table entry, which lies inside the file.
+fn parse_header<'b>(
+    json: &[u8],
+    file_len: usize,
+    read: impl Fn(&Entry) -> &'b [u8],
+) -> io::Result<(HashMap<String, Value>, Tensors, Packed)> {
     let header: serde_json::Value = serde_json::from_slice(json)
         .map_err(|e| invalid_model(format_args!("packed header is not valid JSON: {e}")))?;
     match header["format"].as_str() {
         Some(FORMAT) => {}
         other => return Err(invalid_model(format_args!("packed format {other:?} is not {FORMAT}"))),
     }
-    let table = Table::parse(&header, MAGIC.len() + 8 + json.len(), data.len())?;
-    let (tensors, packed) = bind(&table, |e| &data[e.off..][..e.nbytes])?;
-    Ok((metadata(&header)?, tensors, packed))
+    let table = Table::parse(&header, MAGIC.len() + 8 + json.len(), file_len)?;
+    let kv = metadata(&header)?;
+    let (tensors, packed) = bind(&table, read)?;
+    Ok((kv, tensors, packed))
 }
 
 #[cfg(test)]
+#[path = "packed/tests.rs"]
 mod tests;
