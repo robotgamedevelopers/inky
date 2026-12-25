@@ -9,7 +9,7 @@ use super::model::Pb;
 use super::*;
 use crate::blocks::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::gguf::packed::{LowRank, Packed, Rotation};
-use crate::n2_attn::{gemm_kernel, low_rank_down, N2GemmArgs, N2RotArgs, N2Seg};
+use crate::n2_attn::{gemm_kernel, low_rank_down, N2DownArgs, N2GemmArgs, N2RotArgs, N2Seg};
 use std::collections::HashMap;
 
 mod experts;
@@ -26,18 +26,15 @@ pub(super) fn shaders() -> String {
 }
 
 /// Kernels every packed model dispatches; the experts' are built with their words.
-pub(super) fn kernel_names() -> impl Iterator<Item = &'static str> { ATTENTION_KERNELS.iter().chain(vocab::KERNEL_NAMES).copied() }
+pub(super) fn kernel_names() -> impl Iterator<Item = &'static str> { crate::n2_attn::KERNELS.iter().chain(vocab::KERNEL_NAMES).copied() }
 
-const ATTENTION_KERNELS: &[&str] = &[
-    "k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16", "k_n2_gemm_rg4_32", "k_n2_gemm_rg5_16", "k_n2_gemm_rg5_32",
-];
 pub(super) const LOW_RANK: usize = 32;
 
 /// A rotation whose signs and mixing matrix are in the parameter buffer, at float offsets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rot { sg: u32, q: u32, n: u32, block: u32 }
 
-/// `a`: file offset, f16 `[rows][32]`. `down`: float offset into the parameter buffer, f16 `[k][32]`, already rotated.
+/// `a`: file offset, f16 `[rows][32]`. `down`: float offset into the parameter buffer, f16 `[k][32]`.
 #[derive(Clone, Copy, Debug)]
 struct Correction { a: u64, down: u32 }
 
@@ -89,7 +86,7 @@ fn correction(g: &Gguf, low: LowRank, r: Rotation, pb: &mut Pb) -> Correction {
     let (n, block) = (r.n as usize, r.block as usize);
     let b: Vec<f32> = g.at(low.b, LOW_RANK * n * block * 2).as_chunks::<2>().0.iter()
         .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c))).collect();
-    let down = low_rank_down(&b, &floats(g, r.sg, n * block), &floats(g, r.q, n * n), block);
+    let down = low_rank_down(&b, n * block);
     let bytes: Vec<u8> = down.into_iter().flat_map(|x| f32_to_f16_bits(x).to_le_bytes()).collect();
     Correction { a: low.a, down: pb.raw(&bytes) / 4 }
 }
@@ -114,6 +111,7 @@ impl Engine {
         // One rotation per distinct input. A correction's inner row depends on the matrix as well as the input; a list
         // holds at most one corrected matrix (q or o), so one scratch region does.
         let mut rots: Vec<N2RotArgs> = Vec::new();
+        let mut down: Option<N2DownArgs> = None;
         let mut lists: [Vec<N2Seg>; 2] = Default::default();
         for s in &packed {
             let p = proj.by_payload[&(u64::from(s.w_hi) << 32 | u64::from(s.w_lo))];
@@ -129,9 +127,9 @@ impl Engine {
             });
             let (mut rank, mut a) = (0, 0);
             if let Some(c) = p.low_rank {
-                assert!(rots.iter().all(|r| r.rank == 0), "one corrected projection a dispatch");
+                assert!(down.is_none(), "one corrected projection a dispatch");
                 (rank, a) = (LOW_RANK as u32, c.a);
-                (rots[i].rank, rots[i].b_off, rots[i].g_off) = (rank, c.down, b.pk_g);
+                down = Some(N2DownArgs { in_off: s.xh_off, g_off: b.pk_g, b_off: c.down, k, t: t as u32, stride_in: k, in_half: 1, pad0: 0 });
             }
             let five = s.wtype == T_PK_A5;
             lists[usize::from(five)].push(N2Seg {
@@ -143,6 +141,10 @@ impl Engine {
         }
         for r in &rots {
             self.go_nb(e, cls, "k_n2_rot", r, (t, 1, 1), (r.n * r.block / 16) as usize);
+        }
+        if let Some(d) = &down {
+            let (grid, threads) = d.grid();
+            self.go_nb(e, cls, "k_n2_down", d, grid, threads);
         }
         e.barrier();
         for list in lists.iter().filter(|l| !l.is_empty()) {

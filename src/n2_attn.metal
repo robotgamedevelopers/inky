@@ -6,15 +6,13 @@
 // Q (x) H is orthogonal, so the inverse is x = sg * ((Q^T (x) H_B / sqrt(B)) y): the same kernel with Q transposed and the
 // signs applied last. The two factors commute, so the kernel is free to run H first and Q last.
 //
-// A low-rank correction A (B x) in the unrotated space equals A (B' y) with B' = B rotated once at load; no kernel here ever
-// needs the unrotated input.
+// The low-rank corrections of the looped layers, A (B x), are stored for the unrotated x.
 
 struct N2RotArgs {
     uint in_off, out_off;       // float offsets into A (out: half rows, stride_out halves)
     uint sg_off, q_off;         // float offsets into PB: signs[n * B], Q[n * n]
     uint n, B, T, inverse;
     uint stride_in, stride_out, in_half, out_float;
-    uint b_off, g_off, rank, pad0;   // rank != 0: also g[t][32] = B' y (B'^T half [n * B][32] at PB + b_off floats; g float at A + g_off)
 };
 
 // Hadamard over 16 values held as 4 float4 (index = 4 * vector + lane), unnormalised
@@ -29,8 +27,7 @@ inline void n2_h16(thread float4 * v) {
 
 // One threadgroup per token, n * B / 16 threads (144, 192, 72). Two or three Hadamard passes, then the Q mix as the epilogue.
 kernel void k_n2_rot(device const float * PB [[buffer(1)]], device float * A [[buffer(2)]], constant N2RotArgs & a [[buffer(5)]],
-                     uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                     ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {
+                     uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float tg[3072];
     if (t >= a.T) return;
     const uint B = a.B, n = a.n, base = uint(tid) * 16, blk = base / B, b0 = base % B;
@@ -96,19 +93,34 @@ kernel void k_n2_rot(device const float * PB [[buffer(1)]], device float * A [[b
         device half4 * y = (device half4 *) ((device half *) (A + a.out_off) + (ulong) t * a.stride_out + base);
         for (int i = 0; i < 4; i++) y[i] = half4(v[i]);
     }
-    if (a.rank == 0) return;
-    // low-rank down projection: one partial sum per simdgroup, then a sum over simdgroups. tg is free again after this barrier.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    device const half4 * b = (device const half4 *) (PB + a.b_off) + base * 8;
+}
+
+// g = B x, the down half of a low-rank correction A (B x), on the UNROTATED input: it runs beside the rotation of the same input and adds
+// no stage. Grid (K / 768, T), 48 threads: one token and 768 channels a threadgroup, partial sums g[t][segment][32], added where they are
+// used (n2_out). One token at a time on purpose: sharing the reads of b over 2 or 4 tokens spills registers and is 3 to 9 times slower.
+struct N2DownArgs { uint in_off, g_off, b_off, K, T, stride_in, in_half, pad0; };    // b = half [K][32] (B transposed) at PB + b_off floats
+kernel void k_n2_down(device const float * PB [[buffer(1)]], device float * A [[buffer(2)]], constant N2DownArgs & a [[buffer(5)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float4 part[4][8];
+    const uint seg = tgp.x, t = tgp.y, col = seg * 768 + tid * 16;
+    device const half4 * b = (device const half4 *) (PB + a.b_off) + col * 8;
+    float4 x[4];
+    if (a.in_half) { device const half4 * p = (device const half4 *) ((device const half *) (A + a.in_off) + (ulong) t * a.stride_in + col); for (int i = 0; i < 4; i++) x[i] = float4(p[i]); }
+    else { device const float4 * p = (device const float4 *) (A + a.in_off + (ulong) t * a.stride_in + col); for (int i = 0; i < 4; i++) x[i] = p[i]; }
     float4 g[8];
     for (int j = 0; j < 8; j++) g[j] = 0.0f;
-    for (uint c = 0; c < 16; c++) { const float x = v[c / 4][c % 4]; for (int j = 0; j < 8; j++) g[j] += x * float4(b[c * 8 + j]); }
-    for (int j = 0; j < 8; j++) { const float4 s = simd_sum(g[j]); if (simd_is_first()) ((threadgroup float4 *) (tg + uint(sg) * 32))[j] = s; }
+    for (uint i = 0; i < 4; i++) {
+        const float4 v = x[i];
+        for (int j = 0; j < 8; j++)
+            g[j] += v.x * float4(b[i * 32 + j]) + v.y * float4(b[i * 32 + 8 + j]) + v.z * float4(b[i * 32 + 16 + j]) + v.w * float4(b[i * 32 + 24 + j]);
+    }
+    for (int j = 0; j < 8; j++) { const float4 v = simd_sum(g[j]); if (simd_is_first()) part[sg][j] = v; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32) {
-        float s = 0.0f;
-        for (uint i = 0; i < nsg; i++) s += tg[i * 32 + tid];
-        A[a.g_off + t * 32 + tid] = s;
+    if (tid < 8) {
+        float4 v = part[0][tid];
+        for (uint i = 1; i < nsg; i++) v += part[i][tid];
+        ((device float4 *) (A + a.g_off + (t * (a.K / 768) + seg) * 32))[tid] = v;
     }
 }
 
@@ -131,7 +143,7 @@ constant float N2_L5[32] = {
 
 struct N2Seg {
     uint pay_lo, pay_hi, sc_lo, sc_hi, bits, nrows, K, tile_start, xh_off, out_off, ldo, hout;
-    uint a_lo, a_hi, g_off, rank;    // rank != 0: Y[t][r] += sum_j a[r][j] g[t][j], a = half [nrows][32] in W
+    uint a_lo, a_hi, g_off, rank;    // rank != 0: Y[t][r] += sum_j a[r][j] sum_s g[t][s][j], a = half [nrows][32] in W, g from k_n2_down
 };
 struct N2GemmArgs { uint nseg, T, split, pad1; N2Seg seg[10]; };   // split: the column split of every segment (see k_n2_gemm)
 
@@ -182,7 +194,10 @@ template [[host_name("k_n2_unpack5")]] kernel void k_n2_unpack<5>(device const u
 // one finished 4-row value out, with the low-rank correction when the segment has one. la: rows r .. r + 3 of a
 inline void n2_out(float4 v, constant N2Seg & S, device const half4 * la, device float * A, uint t, uint r) {
     if (S.rank) {
-        device const float4 * g = (device const float4 *) (A + S.g_off + t * 32);
+        const uint ns = S.K / 768;
+        device const float4 * gp = (device const float4 *) (A + S.g_off + t * 32 * ns);
+        float4 g[8];
+        for (uint j = 0; j < 8; j++) { g[j] = gp[j]; for (uint i = 1; i < ns; i++) g[j] += gp[i * 8 + j]; }
         for (uint j = 0; j < 8; j++) v += float4(dot(float4(la[j]), g[j]), dot(float4(la[8 + j]), g[j]), dot(float4(la[16 + j]), g[j]), dot(float4(la[24 + j]), g[j]));
     }
     if (S.hout) *(device half4 *) ((device half *) (A + S.out_off) + (ulong) t * S.ldo + r) = half4(v);
@@ -282,16 +297,18 @@ inline void n2_rg_unpack(thread const N2Raw & w, thread RT & rT) {
 
 
 
-// grid (row tiles of 16 over all segments), 32 * SPLIT threads, T <= N: simdgroup i takes run i of the columns. A tensor multiply costs
-// its full N token rows whatever T is, so N = 16 serves up to 16 tokens and N = 32 the rest; above 32 k_n2_gemm shares its tiles better.
+// grid (T / N, row tiles of 16 over all segments), 32 * SPLIT threads: simdgroup i takes run i of the columns. A tensor multiply costs its
+// full N token rows whatever T is, so the smallest N that holds the tokens is used, and N = 64 repeats for longer prompts.
 // One simdgroup per row block leaves a 40-core GPU half empty and waiting on long chains: M5 Max, 24 tokens, q k v og rel 48 us and
 // o 39 us unsplit, 37 us split by 3 and 15 us split by 6.
 template <uint BITS, int N, int SPLIT>
 kernel void k_n2_gemm_rg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant N2GemmArgs & args [[buffer(5)]],
-                         uint tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float part[SPLIT][DEC_M * N];
-    if (args.T > uint(N) || args.split != uint(SPLIT)) return;      // refused in Rust (gemm_kernel); never half a result
+    if (args.split != uint(SPLIT)) return;      // refused in Rust (gemm_kernel); never half a result
+    const uint tgq = tgp.y, t0 = tgp.x * N;
+    if (t0 >= args.T) return;
     uint si = 0;
     while (si + 1 < args.nseg && tgq >= args.seg[si + 1].tile_start) si++;
     constant N2Seg & S = args.seg[si];
@@ -299,8 +316,8 @@ kernel void k_n2_gemm_rg(device const uchar * W [[buffer(0)]], device float * A 
     const uint r0 = rb + (((lane >> 1) & 3) | ((lane >> 4) << 2)), kb = (lane & 1) * 4 + ((lane >> 3) & 1) * 8;
     device const uchar * pay = W + (ulong(S.pay_hi) << 32 | S.pay_lo);
     device const half * sc = (device const half *) (W + (ulong(S.sc_hi) << 32 | S.sc_lo));
-    const int nt = (int) args.T;
-    auto tX = tensor((device half *) (A + S.xh_off), dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
+    const int nt = min(N, (int) (args.T - t0));
+    auto tX = tensor((device half *) (A + S.xh_off) + (ulong) t0 * K, dextents<int32_t, 2>((int) K, nt), array<int, 2>({1, (int) K}));
     N2_OP(N) mm;
     auto rT = mm.template get_right_input_cooperative_tensor<half, half, float>();
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(rT), float>();
@@ -320,9 +337,10 @@ kernel void k_n2_gemm_rg(device const uchar * W [[buffer(0)]], device float * A 
     for (uint t = tid / 4; t < uint(nt); t += 8 * SPLIT) {
         float4 v = 0.0f;
         for (int i = 0; i < SPLIT; i++) v += *(threadgroup const float4 *) (part[i] + t * DEC_M + r4);
-        n2_out(v, S, la, A, t, rb + r4);
+        n2_out(v, S, la, A, t0 + t, rb + r4);
     }
 }
-#define N2_RG(BITS, N, S) template [[host_name("k_n2_gemm_rg" #BITS "_" #N "_" #S)]] kernel void k_n2_gemm_rg<BITS, N, S>(device const uchar *, device float *, constant N2GemmArgs &, uint, ushort, ushort, ushort);
-N2_RG(4, 16, 3) N2_RG(4, 32, 3) N2_RG(4, 16, 6) N2_RG(4, 32, 6) N2_RG(5, 16, 3) N2_RG(5, 32, 3)
+#define N2_RG(BITS, N, S) template [[host_name("k_n2_gemm_rg" #BITS "_" #N "_" #S)]] kernel void k_n2_gemm_rg<BITS, N, S>(device const uchar *, device float *, constant N2GemmArgs &, uint2, ushort, ushort, ushort);
+#define N2_RG_ROWS(BITS, S) N2_RG(BITS, 16, S) N2_RG(BITS, 32, S) N2_RG(BITS, 48, S) N2_RG(BITS, 64, S)
+N2_RG_ROWS(4, 3) N2_RG_ROWS(4, 6) N2_RG_ROWS(5, 3)
 #endif // NO_MPP

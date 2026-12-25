@@ -8,7 +8,7 @@ fn packed_scratch_lies_behind_every_other_region() {
     let b = plain.with_packed_scratch();
     assert_eq!(b.pk_x[0], plain.end);
     assert!(b.pk_x[1] >= b.pk_x[0] + (128 * NH * HD / 2) as u32 && b.pk_x[2] >= b.pk_x[1] + (128 * E / 2) as u32);
-    assert!(b.pk_g >= b.pk_x[2] + (128 * E / 2) as u32 && b.end >= b.pk_g + (128 * LOW_RANK) as u32);
+    assert!(b.pk_g >= b.pk_x[2] + (128 * E / 2) as u32 && b.end >= b.pk_g + (128 * crate::n2_attn::down_floats(3072)) as u32);
 }
 
 /// Prefills `prompt`, then decodes `steps` tokens one at a time on the batched path, each chosen by `next` from the logits

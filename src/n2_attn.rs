@@ -17,10 +17,36 @@ pub struct N2RotArgs {
     pub stride_out: u32,
     pub in_half: u32,
     pub out_float: u32,
-    pub b_off: u32,
+}
+
+/// Channels of one partial sum of the low-rank down projection.
+const DOWN_SEGMENT: u32 = 768;
+
+/// `N2DownArgs`: the down half of a low-rank correction, on the same unrotated input as the rotation it runs beside.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct N2DownArgs {
+    pub in_off: u32,
     pub g_off: u32,
-    pub rank: u32,
+    pub b_off: u32,
+    pub k: u32,
+    pub t: u32,
+    pub stride_in: u32,
+    pub in_half: u32,
     pub pad0: u32,
+}
+
+impl N2DownArgs {
+    /// Grid and threads per threadgroup of `k_n2_down`.
+    pub fn grid(&self) -> ((usize, usize, usize), usize) {
+        assert!(self.k.is_multiple_of(DOWN_SEGMENT), "low-rank input of {} channels: the kernel needs a multiple of {DOWN_SEGMENT}", self.k);
+        (((self.k / DOWN_SEGMENT) as usize, self.t as usize, 1), DOWN_SEGMENT as usize / 16)
+    }
+}
+
+/// Floats a token's partial sums take at `g_off` for a `k`-wide input.
+pub const fn down_floats(k: usize) -> usize {
+    k / DOWN_SEGMENT as usize * 32
 }
 
 /// `N2Seg`: one packed matrix of a dispatch.
@@ -56,6 +82,13 @@ pub struct N2GemmArgs {
     pub seg: [N2Seg; 10],
 }
 
+/// Every kernel [`gemm_kernel`] and the packed dispatch can name, for building pipelines at load.
+pub const KERNELS: [&str; 14] = [
+    "k_n2_rot", "k_n2_down", "k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3", "k_n2_gemm_rg4_48_3", "k_n2_gemm_rg4_64_3", "k_n2_gemm_rg4_16_6",
+    "k_n2_gemm_rg4_32_6", "k_n2_gemm_rg4_48_6", "k_n2_gemm_rg4_64_6", "k_n2_gemm_rg5_16_3", "k_n2_gemm_rg5_32_3", "k_n2_gemm_rg5_48_3",
+    "k_n2_gemm_rg5_64_3",
+];
+
 /// 16-row tiles of a packed matrix. The kernels write whole tiles, so any other row count is refused here.
 pub fn row_tiles(nrows: u32) -> u32 {
     assert!(nrows > 0 && nrows.is_multiple_of(16), "packed matrix of {nrows} rows: the kernels need a multiple of 16");
@@ -84,22 +117,16 @@ impl N2GemmArgs {
 }
 
 /// The kernel for `a`, with its grid over `tiles` 16-row tiles and its threads per threadgroup. A tensor multiply costs its full token
-/// rows whatever the token count is, so 16 and 32 token forms cover decode; above 32 the staged kernel shares one unpacked tile
-/// between four simdgroups. All of them give the same bits.
+/// rows whatever the token count is, so the smallest form that holds the tokens is taken. All of them give the same bits.
 pub fn gemm_kernel(a: &N2GemmArgs, tiles: usize) -> (&'static str, (usize, usize, usize), usize) {
-    let (bits, t, split) = (a.seg[0].bits, a.t as usize, a.split);
-    let name = match (bits, t, split) {
-        (4, 33.., _) => return ("k_n2_gemm4", (t.div_ceil(64), tiles, 1), 128),
-        (5, 33.., _) => return ("k_n2_gemm5", (t.div_ceil(64), tiles, 1), 128),
-        (4, 0..=16, 3) => "k_n2_gemm_rg4_16_3",
-        (4, _, 3) => "k_n2_gemm_rg4_32_3",
-        (4, 0..=16, 6) => "k_n2_gemm_rg4_16_6",
-        (4, _, 6) => "k_n2_gemm_rg4_32_6",
-        (5, 0..=16, 3) => "k_n2_gemm_rg5_16_3",
-        (5, _, 3) => "k_n2_gemm_rg5_32_3",
-        _ => panic!("no packed attention kernel for {bits} bits, column split {split}"),
-    };
-    (name, (tiles, 1, 1), 32 * split as usize)
+    let rows = match a.t { 0..=16 => 0, 17..=32 => 1, 33..=48 => 2, _ => 3 };
+    let name = match (a.seg[0].bits, a.split) {
+        (4, 3) => ["k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3", "k_n2_gemm_rg4_48_3", "k_n2_gemm_rg4_64_3"],
+        (4, 6) => ["k_n2_gemm_rg4_16_6", "k_n2_gemm_rg4_32_6", "k_n2_gemm_rg4_48_6", "k_n2_gemm_rg4_64_6"],
+        (5, 3) => ["k_n2_gemm_rg5_16_3", "k_n2_gemm_rg5_32_3", "k_n2_gemm_rg5_48_3", "k_n2_gemm_rg5_64_3"],
+        (bits, split) => panic!("no packed attention kernel for {bits} bits, column split {split}"),
+    }[rows];
+    (name, ((a.t as usize).div_ceil((rows + 1) * 16), tiles, 1), 32 * a.split as usize)
 }
 
 /// Rotate one row the way the packed weights expect their input: signs, orthonormal Hadamard per block, then `q` over blocks.
@@ -130,18 +157,10 @@ pub fn rotate(row: &[f32], sg: &[f32], q: &[f32], block: usize) -> Vec<f32> {
     out
 }
 
-/// `b` ([rank][k], original space) as the rotation kernel reads it: rotated, then transposed to [k][rank].
-/// `A (B x) = A (B' x')` because the rotation is orthogonal, so the engine never needs the unrotated input.
-pub fn low_rank_down(b: &[f32], sg: &[f32], q: &[f32], block: usize) -> Vec<f32> {
-    let k = sg.len();
+/// `b` ([rank][k]) as the down kernel reads it: transposed to [k][rank].
+pub fn low_rank_down(b: &[f32], k: usize) -> Vec<f32> {
     let rank = b.len() / k;
-    let mut out = vec![0.0; b.len()];
-    for (j, row) in b.chunks_exact(k).enumerate() {
-        for (c, v) in rotate(row, sg, q, block).into_iter().enumerate() {
-            out[c * rank + j] = v;
-        }
-    }
-    out
+    (0..b.len()).map(|i| b[i % rank * k + i / rank]).collect()
 }
 
 #[cfg(test)]
@@ -150,7 +169,8 @@ mod tests {
 
     #[test]
     fn argument_layouts_match_the_shader() {
-        assert_eq!(std::mem::size_of::<N2RotArgs>(), 64);
+        assert_eq!(std::mem::size_of::<N2RotArgs>(), 48);
+        assert_eq!(std::mem::size_of::<N2DownArgs>(), 32);
         assert_eq!(std::mem::size_of::<N2Seg>(), 64);
         assert_eq!(std::mem::size_of::<N2GemmArgs>(), 16 + 640);
     }
@@ -174,26 +194,25 @@ mod tests {
         for (i, v) in r.iter().enumerate() {
             assert!((v + q[(i / block) * n] / (block as f32).sqrt()).abs() < 1e-6);
         }
-        // the low-rank down matrix gives the same product from the rotated input
-        let b: Vec<f32> = x.iter().chain(&y).copied().collect();
-        let bt = low_rank_down(&b, &sg, &q, block);
-        for j in 0..2 {
-            let g: f32 = (0..n * block).map(|k| bt[k * 2 + j] * rx[k]).sum();
-            assert!((g - dot(&b[j * n * block..(j + 1) * n * block], &x)).abs() < 1e-5);
-        }
+    }
+
+    #[test]
+    fn the_down_matrix_is_a_transpose() {
+        assert_eq!(low_rank_down(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3), [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!((down_floats(2304), down_floats(3072)), (96, 128));
     }
 
     #[test]
     fn every_token_count_has_a_kernel() {
         for (bits, k) in [(4, 2304), (5, 2304), (4, 3072)] {
-            for t in [1, 16, 17, 24, 32, 33, 64, 65, 2048] {
+            for t in [1, 16, 17, 24, 32, 33, 48, 49, 64, 65, 2048] {
                 let (a, tiles) = N2GemmArgs::new(t, &[N2Seg { bits, nrows: 160, k, ..Default::default() }]);
                 assert_eq!(tiles, 10);
                 let (name, grid, threads) = gemm_kernel(&a, tiles);
-                assert!(name.starts_with("k_n2_gemm") && name.contains(&bits.to_string()));
-                let covered = if threads == 128 { grid.0 * 64 } else if name.contains("_16_") { 16 } else { 32 };
-                assert!(covered >= t as usize, "{name} covers {covered} of {t}");
-                assert!(threads == 128 || threads == 32 * a.split as usize);
+                assert!(KERNELS.contains(&name) && name.starts_with("k_n2_gemm") && name.contains(&bits.to_string()));
+                let rows: usize = name.split('_').nth(4).unwrap().parse().unwrap();
+                assert!(grid.0 * rows >= t as usize && (grid.0 - 1) * rows < t as usize, "{name} x {} for {t}", grid.0);
+                assert!(threads == 32 * a.split as usize && name.ends_with(&a.split.to_string()));
             }
         }
     }
@@ -201,10 +220,11 @@ mod tests {
     // ---- on the GPU, against plain Rust, on synthetic weights
     use crate::metal::{Enc, Gpu};
 
-    const ROT: [&str; 3] = ["k_n2_rot", "k_n2_unpack4", "k_n2_unpack5"];
-    const GEMM: [&str; 8] = [
-        "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3", "k_n2_gemm_rg4_16_6", "k_n2_gemm_rg4_32_6", "k_n2_gemm_rg5_16_3",
-        "k_n2_gemm_rg5_32_3",
+    const PLAIN: [&str; 4] = ["k_n2_rot", "k_n2_down", "k_n2_unpack4", "k_n2_unpack5"];
+    const FORMS: [[&str; 5]; 3] = [
+        ["k_n2_gemm4", "k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3", "k_n2_gemm_rg4_48_3", "k_n2_gemm_rg4_64_3"],
+        ["k_n2_gemm5", "k_n2_gemm_rg5_16_3", "k_n2_gemm_rg5_32_3", "k_n2_gemm_rg5_48_3", "k_n2_gemm_rg5_64_3"],
+        ["k_n2_gemm4", "k_n2_gemm_rg4_16_6", "k_n2_gemm_rg4_32_6", "k_n2_gemm_rg4_48_6", "k_n2_gemm_rg4_64_6"],
     ];
 
     fn gpu(mpp: bool) -> Gpu {
@@ -215,7 +235,7 @@ mod tests {
             include_str!("prefill.metal"),
             include_str!("n2_attn.metal")
         );
-        let names: Vec<&str> = ROT.into_iter().chain(GEMM.into_iter().filter(|_| mpp)).collect();
+        let names: Vec<&str> = PLAIN.into_iter().chain(FORMS.into_iter().flatten().filter(|_| mpp)).collect();
         Gpu::new_with_lang(&src, &names, mpp)
     }
 
@@ -330,23 +350,33 @@ mod tests {
             let sg: Vec<f32> = (0..k).map(|_| if rng.next() & 1 == 0 { 1.0 } else { -1.0 }).collect();
             let x: Vec<f32> = (0..k * t).map(|_| rng.unit()).collect();
             let down: Vec<f32> = (0..32 * k).map(|_| rng.unit() * 0.1).collect();
-            let bt: Vec<u16> = low_rank_down(&down, &sg, &q, block).into_iter().map(f16_bits).collect();
+            let bt: Vec<u16> = low_rank_down(&down, k).into_iter().map(f16_bits).collect();
             let pb = g.buffer_with(&[bytes(&sg), bytes(&q), &[0u8; 12][..(4 - n * n % 4) % 4 * 4], bytes(&bt)].concat());
             let b_off = (k + (n * n).next_multiple_of(4)) as u32;
-            let a = g.buffer_with(bytes(&[&x[..], &vec![0.0; 2 * k * t + 32 * t]].concat()));
+            let (kt, gt) = (k * t, down_floats(k) * t);
+            let xh: Vec<u16> = x.iter().map(|&v| f16_bits(v)).collect();
+            let a = g.buffer_with(&[bytes(&x), bytes(&vec![0.0f32; 2 * kt + 2 * gt]), bytes(&xh)].concat());
             let base = N2RotArgs { q_off: k as u32, n: n as u32, block: block as u32, t: t as u32, stride_in: k as u32, stride_out: k as u32, out_float: 1, ..Default::default() };
-            let kt = (k * t) as u32;
             let go = |e: &Enc, r: N2RotArgs| {
                 e.pso(&g.pso("k_n2_rot"));
                 e.bytes(&r, 5);
                 e.dispatch((t, 1, 1), k / 16);
                 e.barrier();
             };
+            let segments = k.is_multiple_of(768);
             run(g, &none, &pb, &a, |e| {
-                go(e, N2RotArgs { out_off: kt, b_off, g_off: 3 * kt, rank: 32, ..base });
-                go(e, N2RotArgs { in_off: kt, out_off: 2 * kt, inverse: 1, ..base });
+                go(e, N2RotArgs { out_off: kt as u32, ..base });
+                go(e, N2RotArgs { in_off: kt as u32, out_off: 2 * kt as u32, inverse: 1, ..base });
+                for in_half in (0..2).filter(|_| segments) {
+                    let in_off = if in_half == 0 { 0 } else { 3 * kt + 2 * gt } as u32;
+                    let d = N2DownArgs { in_off, g_off: (3 * kt + in_half as usize * gt) as u32, b_off, k: k as u32, t: t as u32, stride_in: k as u32, in_half, pad0: 0 };
+                    let (grid, threads) = d.grid();
+                    e.pso(&g.pso("k_n2_down"));
+                    e.bytes(&d, 5);
+                    e.dispatch(grid, threads);
+                }
             });
-            let out: Vec<f32> = unsafe { read(&a, k * t * 4, 2 * k * t + 32 * t) };
+            let out: Vec<f32> = unsafe { read(&a, kt * 4, 2 * kt + 2 * gt) };
             for i in 0..t {
                 let xi = &x[i * k..(i + 1) * k];
                 let want = rotate(xi, &sg, &q, block);
@@ -354,9 +384,10 @@ mod tests {
                     assert!((out[i * k + c] - want[c]).abs() < 1e-5, "{n}x{block} rotation, token {i}, channel {c}");
                     assert!((out[(t + i) * k + c] - xi[c]).abs() < 1e-5, "{n}x{block} inverse, token {i}, channel {c}");
                 }
-                for j in 0..32 {
+                for (j, half) in (0..32).flat_map(|j| [(j, 0), (j, 1)]).filter(|_| segments) {
                     let g0: f32 = (0..k).map(|c| down[j * k + c] * xi[c]).sum();
-                    assert!((out[2 * k * t + i * 32 + j] - g0).abs() < 5e-3, "{n}x{block} low rank, token {i}, row {j}");
+                    let g1: f32 = (0..k / 768).map(|s| out[2 * kt + half * gt + i * down_floats(k) + s * 32 + j]).sum();
+                    assert!((g1 - g0).abs() < 5e-3, "{n}x{block} low rank, half input {half}, token {i}, row {j}: {g1} for {g0}");
                 }
             }
         }
@@ -393,32 +424,24 @@ mod tests {
         let g = gpu(true);
         rotation_and_unpack(&g);
         let mut rng = Rng(9);
-        for (bits, nrows, k) in [(4u32, 96usize, 640usize), (5, 96, 640), (4, 32, 3072)] {
+        for (bits, nrows, k) in [(4u32, 96usize, 768usize), (5, 96, 768), (4, 32, 3072)] {
             let p = packed(&g, &mut rng, bits, nrows, k);
             let lv = levels(bits);
             let wt: Vec<f32> = (0..nrows * k).map(|i| f16_val(weight(&lv, &p.pay, &p.sc, bits, k, i / k, i % k))).collect();
-            for t in [1usize, 15, 16, 17, 31, 32, 33, 64] {
+            for t in [1usize, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
                 let x: Vec<u16> = (0..t * k).map(|_| f16_bits(rng.unit())).collect();
-                let low: Vec<f32> = (0..t * 32).map(|_| rng.unit()).collect();
-                let (xf, gf, of) = ((t * k).div_ceil(2), t * 32, t * nrows);
+                let ns = k / 768;
+                let low: Vec<f32> = (0..t * 32 * ns).map(|_| rng.unit()).collect();
+                let (xf, gf, of) = ((t * k).div_ceil(2), t * 32 * ns, t * nrows);
                 let mut arena = vec![0u8; (xf + gf + of) * 4];
                 arena[..x.len() * 2].copy_from_slice(bytes(&x));
                 arena[xf * 4..(xf + gf) * 4].copy_from_slice(bytes(&low));
                 for (hout, rank) in [(0u32, 0u32), (1, 0), (0, 32), (1, 32)] {
                     let seg = N2Seg { out_off: (xf + gf) as u32, g_off: xf as u32, hout, rank, ..p.seg };
                     let (args, tiles) = N2GemmArgs::new(t as u32, &[seg]);
-                    let staged = (if bits == 4 { "k_n2_gemm4" } else { "k_n2_gemm5" }, (t.div_ceil(64), tiles, 1), 128);
-                    let rg = |n: usize| {
-                        let name = match (bits, args.split) {
-                            (4, 3) => ["k_n2_gemm_rg4_16_3", "k_n2_gemm_rg4_32_3"],
-                            (4, _) => ["k_n2_gemm_rg4_16_6", "k_n2_gemm_rg4_32_6"],
-                            _ => ["k_n2_gemm_rg5_16_3", "k_n2_gemm_rg5_32_3"],
-                        }[n];
-                        (name, (tiles, 1, 1), 32 * args.split as usize)
-                    };
-                    // every form that holds this many tokens; above 32 the staged one, which must also not depend on the tokens beside it
-                    let mut forms = vec![staged, gemm_kernel(&args, tiles)];
-                    forms.extend((0..2).filter(|n| t <= 16 << n).map(rg));
+                    let names = FORMS[match (bits, args.split) { (4, 3) => 0, (5, _) => 1, _ => 2 }];
+                    let mut forms = vec![(names[0], (t.div_ceil(64), tiles, 1), 128), gemm_kernel(&args, tiles)];
+                    forms.extend((1..5).map(|n| (names[n], (t.div_ceil(16 * n), tiles, 1), 32 * args.split as usize)));
                     let mut first: Option<Vec<u32>> = None;
                     for (name, grid, threads) in forms {
                         let a = g.buffer_with(&arena);
@@ -436,7 +459,7 @@ mod tests {
                         for r in 0..nrows {
                             let mut y: f64 = (0..k).map(|c| f16_val(x[i * k + c]) as f64 * wt[r * k + c] as f64).sum();
                             if rank != 0 {
-                                y += (0..32).map(|j| f16_val(p.up[r * 32 + j]) as f64 * low[i * 32 + j] as f64).sum::<f64>();
+                                y += (0..32 * ns).map(|j| f16_val(p.up[r * 32 + j % 32]) as f64 * low[i * 32 * ns + j] as f64).sum::<f64>();
                             }
                             let n = i * nrows + r;
                             let v = if hout != 0 { f16_val((got[n / 2] >> (16 * (n % 2))) as u16) } else { f32::from_bits(got[n]) };
