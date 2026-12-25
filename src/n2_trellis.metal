@@ -9,6 +9,7 @@
 //
 // Gate/up: 1152 gate rows, then the 1152 up rows. At 24 lanes an expert has about two tokens, so the weights' decode, not the
 // multiplies, is what costs: these kernels take 8 tokens a pass (the tensor unit's smallest tile) or fewer in plain arithmetic.
+#ifndef NO_MPP   // MoeGemmHArgs and the kernels that fill its tiles exist only with the tensor unit
 struct N2MoeArgs { MoeGemmHArgs g; uint meta_lo, meta_hi, al_lo, al_hi; uint pay_lo, pay_hi, which, pad; };   // which: 0 gate/up, 1 down
 
 template <uint R> struct N2Pieces { static constant constexpr uint n0 = R == 8 ? 16 : 8, n1 = (R & 7) >= 6 ? 4 : R == 5 ? 2 : 0, n2 = R == 7 ? 2 : 0; };
@@ -251,3 +252,4 @@ kernel void k_n2_unpack(device const uchar * W [[buffer(0)]], constant uint * ta
         d[0] = o[0]; d[1] = o[1]; d[2] = o[2]; d[3] = o[3];
     }
 }
+#endif // NO_MPP
