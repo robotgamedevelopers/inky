@@ -2,34 +2,13 @@ use super::*;
 use crate::blocks::KvMode;
 use crate::tokenizer::Tokenizer;
 
-/// Host rotation: orthogonal (keeps length and dot products) and equal to the definition on a small case.
-#[test]
-fn host_rotation_matches_its_definition() {
-    // n = 2 blocks of 4; Q a 2 x 2 rotation by atan(3/4)
-    let (sg, q) = ([1.0f32, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0], [0.8f32, 0.6, -0.6, 0.8]);
-    let x = [1.0f32, 2.0, -3.0, 0.5, 4.0, 0.0, 1.0, -2.0];
-    let mut y = x;
-    rotate_row(&mut y, &sg, &q, 4);
-    for c in 0..2 {
-        for b in 0..4usize {
-            let want: f32 = (0..2).flat_map(|a| (0..4usize).map(move |j| (a, j))).map(|(a, j)| {
-                let sign = if (b & j).count_ones() % 2 == 1 { -1.0 } else { 1.0 };
-                q[c * 2 + a] * sign * 0.5 * sg[a * 4 + j] * x[a * 4 + j]
-            }).sum();
-            assert!((y[c * 4 + b] - want).abs() < 1e-6, "{c} {b}: {} {want}", y[c * 4 + b]);
-        }
-    }
-    let norm = |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>();
-    assert!((norm(&x) - norm(&y)).abs() < 1e-5);
-}
-
 #[test]
 fn packed_scratch_lies_behind_every_other_region() {
     let plain = BArena::new(0, 128, true, 2, 256, 8192);
     let b = plain.with_packed_scratch();
     assert_eq!(b.pk_x[0], plain.end);
     assert!(b.pk_x[1] >= b.pk_x[0] + (128 * NH * HD / 2) as u32 && b.pk_x[2] >= b.pk_x[1] + (128 * E / 2) as u32);
-    assert!(b.pk_u >= b.pk_x[2] + (128 * E / 2) as u32 && b.end >= b.pk_u + (KSPLIT * 128 * MAX_RANK) as u32);
+    assert!(b.pk_g >= b.pk_x[2] + (128 * E / 2) as u32 && b.end >= b.pk_g + (128 * LOW_RANK) as u32);
 }
 
 /// Prefills `prompt`, then decodes `steps` tokens one at a time on the batched path, each chosen by `next` from the logits

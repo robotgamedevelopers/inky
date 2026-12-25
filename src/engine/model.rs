@@ -301,10 +301,10 @@ impl PreparedModel {
         if projections.is_some() && !use_mpp {
             return Err(invalid_model("packed weights need the tensor kernels of an M5 or later"));
         }
-        let packed = projections.map(|proj| {
+        let packed = projections;
+        if packed.is_some() {
             for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
-            super::packed::PackedRun { low_rank: gpu.buffer_with(proj.low_rank_bytes()), proj }
-        });
+        }
         #[cfg(test)]
         let lender = self.lender.take().map(|g| (gpu.buffer_nocopy(g.ptr(), g.map_len()), g));
         let lora = {

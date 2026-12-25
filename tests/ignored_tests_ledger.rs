@@ -419,6 +419,12 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             ".github/workflows/nightly.yml",
             "engine::tests::tc_attn_cross_kernel_0ulp_m5",
         ),
+        (
+            "src/n2_attn.rs",
+            "packed_gemm_kernels_agree_bit_for_bit",
+            ".github/workflows/nightly.yml",
+            "n2_attn::tests::packed_gemm_kernels_agree_bit_for_bit",
+        ),
         // run by hand: no CI runner holds the packed weights
         (
             "src/engine/packed/tests.rs",

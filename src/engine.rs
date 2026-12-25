@@ -1750,9 +1750,9 @@ pub struct BArena {
     ind: u32,
     aw: u32,
     fh: u32,
-    /// packed models only (zero otherwise): rotated inputs, half rows of up to `NH * HD`, `E` and `E`; low-rank sums
+    /// packed models only (zero otherwise): rotated inputs, half rows of up to `NH * HD`, `E` and `E`; low-rank inner rows
     pk_x: [u32; 3],
-    pk_u: u32,
+    pk_g: u32,
     sk: u32,
     sv: u32,
     wo_y: u32,
@@ -1869,7 +1869,7 @@ impl BArena {
     fn with_packed_scratch(mut self) -> BArena {
         let mut take = |n: usize| { let r = self.end; self.end += (n.div_ceil(64) * 64) as u32; r };
         self.pk_x = [take(self.cap * NH * HD / 2), take(self.cap * E / 2), take(self.cap * E / 2)];
-        self.pk_u = take(self.cap * crate::lora::KSPLIT * crate::lora::MAX_RANK);
+        self.pk_g = take(self.cap * packed::LOW_RANK);
         self
     }
     fn vec(&self, i: usize) -> u32 {
@@ -2569,7 +2569,7 @@ pub struct Engine {
     pub gpu: Gpu,
     pub g: Gguf,
     /// Set for a packed weight file (`gguf::packed`).
-    packed: Option<packed::PackedRun>,
+    packed: Option<packed::PackedProjections>,
     /// A GGUF lending its experts and vocabulary to a packed model, and its file's buffer.
     #[cfg(test)]
     lender: Option<(Buf, Gguf)>,
@@ -14511,7 +14511,7 @@ pub fn loopcd_blend_row(z3: &mut [f32], z1: &[f32], softcap: f32, omega_max: f32
 }
 
 #[cfg(test)]
-mod sampling_tests;
+pub(crate) mod sampling_tests;
 
 #[cfg(test)]
 mod kv8_tc_tests;
