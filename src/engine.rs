@@ -9334,7 +9334,11 @@ impl Engine {
                 eps: self.eps,
                 pad: 0,
             };
-            self.on_big_weights(&e, || self.go(&e, C_EMBED, "k_embed_dec", &ea, (n, 1, 1), 256));
+            if self.embed_packed(&e, packed::Tokens::Descriptors(desc_off), b.vec(0), n) {
+                e.barrier();
+            } else {
+                self.on_weights_of(&e, &self.tok_embd, || self.go(&e, C_EMBED, "k_embed_dec", &ea, (n, 1, 1), 256));
+            }
             drop(slab);
             if n_dec < spans.len() {
                 for (si, sp) in spans.iter().enumerate().skip(n_dec) {
@@ -9350,7 +9354,9 @@ impl Engine {
                         eps: self.eps,
                     };
                     e.buf(&sp.lane.toks, 0, 6);
-                    self.on_big_weights(&e, || self.go_nb(&e, C_EMBED, "k_embed", &ea_pf, (sp.t, 1, 1), 256));
+                    if !self.embed_packed(&e, packed::Tokens::Buffer(sp.p0 as u32), b.vec(0) + r0, sp.t) {
+                        self.on_weights_of(&e, &self.tok_embd, || self.go_nb(&e, C_EMBED, "k_embed", &ea_pf, (sp.t, 1, 1), 256));
+                    }
                 }
                 e.barrier();
             }
@@ -9472,7 +9478,9 @@ impl Engine {
                     eps: self.eps,
                 };
                 e.buf(&sp.lane.toks, 0, 6);
-                self.on_big_weights(&e, || self.go_nb(&e, C_EMBED, "k_embed", &ea, (sp.t, 1, 1), 256));
+                if !self.embed_packed(&e, packed::Tokens::Buffer(sp.p0 as u32), b.vec(0) + r0, sp.t) {
+                    self.on_weights_of(&e, &self.tok_embd, || self.go_nb(&e, C_EMBED, "k_embed", &ea, (sp.t, 1, 1), 256));
+                }
             }
             e.barrier();
             None
@@ -9840,7 +9848,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[job], 1);
             let mut hs = Engine::hseg(&self.output, half, logits);
             hs.ldo = self.vocab_pad() as u32;
-            self.on_big_weights(e, || self.gemm_h(e, C_LMHEAD, &[hs], 1));
+            self.on_weights_of(e, &self.output, || self.gemm_h(e, C_LMHEAD, &[hs], 1));
         } else {
             self.mix(e, C_OMIX, &[job]);
             self.mv(e, C_LMHEAD, &[Engine::seg(&self.output, self.ar.fout, logits)]);
@@ -9880,7 +9888,7 @@ impl Engine {
         for g in &gemms {
             let mut hs = Engine::hseg(&self.output, half + (g.k0 * E / 2) as u32, if g.direct { b.lg + (g.k0 * vp) as u32 } else { b.yd });
             hs.ldo = vp as u32;
-            self.on_big_weights(e, || self.gemm_h(e, C_LMHEAD, &[hs], g.rows));
+            self.on_weights_of(e, &self.output, || self.gemm_h(e, C_LMHEAD, &[hs], g.rows));
             if !g.direct {
                 let mut a = RowCopyArgs {
                     src_off: b.yd,
@@ -9913,7 +9921,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut hs = Engine::hseg(&self.output, b.xh[0], lg_off);
             hs.ldo = self.vocab_pad() as u32;
-            self.on_big_weights(e, || self.gemm_h_dec(e, C_LMHEAD, &[hs], n, decode));
+            self.on_weights_of(e, &self.output, || self.gemm_h_dec(e, C_LMHEAD, &[hs], n, decode));
         } else {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut gs = Engine::gseg(&self.output, b.fin, lg_off);
@@ -11142,7 +11150,7 @@ impl Engine {
             }
         }
         // The expert slot: reads the routed rows (`b.fh`, `b.perm`, tiles) and leaves each assignment's output in `b.yd`.
-        if packed_experts { self.packed_experts(e, l, sh(b.fh, E / 2), n, grp_moe_dec.then_some(dec_tl_offs)); } else { self.on_big_weights(e, || {
+        if packed_experts { self.packed_experts(e, l, sh(b.fh, E / 2), n, grp_moe_dec.then_some(dec_tl_offs)); } else { self.on_weights_of(e, &l.gu, || {
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32,

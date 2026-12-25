@@ -1,5 +1,5 @@
 // ======================= experts of a packed weight file =======================
-// Appended after kernels.metal and prefill.metal (uses E, FF, MoeGemmHArgs, DEC_* from there). TRELLIS_GAIN comes from the host.
+// Appended after kernels.metal, prefill.metal and n2_trellis.metal (uses n2_hash and E, FF, MoeGemmHArgs, DEC_* from there). TRELLIS_GAIN comes from the host.
 //
 // In the file an expert row is a bit stream, `rate` bits (4..8, one rate an expert and matrix) for every 4 consecutive weights. A 16-bit
 // hash of the 16 bits ending with a step's own picks a row of a 1024 x 4 signed byte table, a rotation and four signs.
@@ -14,7 +14,6 @@
 #ifndef NO_MPP
 struct N2RelayArgs { uint pay_lo, pay_hi, meta_lo, meta_hi, dst_lo, dst_hi, which, K; };   // which: 0 gate/up, 1 down
 
-inline ushort4 n2_hash(ushort4 x) { x ^= x >> 8; x *= ushort(0x88b5); x ^= x >> 7; x *= ushort(0xdb2d); x ^= x >> 9; return x; }
 
 // Grid (72 tiles of 32 rows, 128 experts), 32 threads: a lane walks one row. The file stores a tile as chunks of 16 steps, 2 rate bytes a
 // row, split into pieces of 8 (16 at rate 8), 4 and 2 bytes, each piece for rows 0..31 before the next; its little-endian words hold the

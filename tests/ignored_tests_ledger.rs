@@ -446,15 +446,9 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
         ),
         (
             "src/engine/packed/tests.rs",
-            "packed_experts_run_whole_prompts_like_their_gguf",
+            "a_packed_model_runs_whole_prompts_like_its_gguf",
             "tests/packed-model.sh",
-            "engine::packed::tests::packed_experts_run_whole_prompts_like_their_gguf",
-        ),
-        (
-            "src/engine/packed/tests.rs",
-            "packed_attention_runs_whole_prompts_like_its_gguf",
-            "tests/packed-model.sh",
-            "engine::packed::tests::packed_attention_runs_whole_prompts_like_its_gguf",
+            "engine::packed::tests::a_packed_model_runs_whole_prompts_like_its_gguf",
         ),
         (
             "src/gguf/packed/tests.rs",

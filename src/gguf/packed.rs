@@ -22,7 +22,7 @@ const ALIGN: usize = 64;
 pub const T_PK_A4: u32 = 300;
 /// Scalar codes, 5 bits a weight, same tiles, one f16 scale per 64 columns of a tile row.
 pub const T_PK_A5: u32 = 301;
-/// Trellis-coded experts at 1 to 2 bits a weight; the rate and offset of each expert are in [`PackedLayer::experts`].
+/// Trellis-coded experts at 1 to 2 bits a weight; the rate and offset of each expert are in the table at [`PackedLayer::meta`].
 pub const T_PK_TRELLIS: u32 = 302;
 /// Vocabulary matrix split into tiers by token frequency; see [`PackedEmbed`] and [`PackedHead`].
 pub const T_PK_VOCAB: u32 = 303;
@@ -53,10 +53,6 @@ pub struct Rotation { pub sg: u64, pub q: u64, pub n: u32, pub block: u32 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LowRank { pub a: u64, pub b: u64 }
 
-/// One expert's two payloads: bits per group of four weights (4 to 8) and absolute file offsets.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PackedExpert { pub gu_rate: u32, pub dn_rate: u32, pub gu: u64, pub dn: u64 }
-
 #[derive(Clone, Debug)]
 pub struct PackedLayer {
     /// input of q, k, v, output gate and relative position
@@ -66,14 +62,13 @@ pub struct PackedLayer {
     pub dn_in: Rotation,
     pub q_low_rank: Option<LowRank>,
     pub o_low_rank: Option<LowRank>,
-    /// `[NEXP][4]` u32 table as stored: gu rate, dn rate, and offsets relative to `gu_pay` and `dn_pay`
+    /// `[NEXP][4]` u32 table as stored: gu rate, dn rate (bits per 4 weights, 4 to 8), and offsets relative to `gu_pay` and
+    /// `dn_pay`. Checked: the kernels follow it blindly.
     pub meta: u64,
     pub gu_pay: u64,
     pub dn_pay: u64,
-    /// f16 `[NEXP][E]`: one scale per output row
+    /// f16 `[NEXP][E]`: one scale per output row. The down matrices' are found through their `QW`.
     pub gu_scale: u64,
-    pub dn_scale: u64,
-    pub experts: Vec<PackedExpert>,
 }
 
 /// Token embedding tiers: 0 = 4 bit, 1 = 3 bit, 2 = trellis, 3 = raw f32 (stored unrotated).
@@ -93,9 +88,10 @@ pub struct PackedHead {
     pub inv_perm: u64,
 }
 
-/// `lut`: i8 `[1024][4]`. `codebook`: f16 `[16384][4]`.
+/// i8 `[1024][4]`, no byte -128: a codeword's signs are applied in a byte. The file also has each table written out as f16
+/// with its rotations and two of its signs, which nothing here reads.
 #[derive(Clone, Copy, Debug)]
-pub struct Codebook { pub lut: u64, pub codebook: u64 }
+pub struct Codebook { pub lut: u64 }
 
 /// Absolute file offsets of everything the packed kernels bind beyond the tensors themselves.
 #[derive(Clone, Debug)]
@@ -268,7 +264,6 @@ impl<'a, 'b, R: Fn(&Entry) -> &'b [u8]> Builder<'a, R> {
         let words: Vec<u32> = (self.read)(meta).as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect();
         // The two payload lengths follow from the rates, so the table is checked before the payloads are looked up.
         let mut size = [0usize; 2];
-        let mut experts = Vec::with_capacity(NEXP);
         for (x, w) in words.as_chunks::<4>().0.iter().enumerate() {
             for (side, groups) in [E * 2 * FF / 4, FF * E / 4].into_iter().enumerate() {
                 let rate = w[side];
@@ -281,14 +276,9 @@ impl<'a, 'b, R: Fn(&Entry) -> &'b [u8]> Builder<'a, R> {
                 }
                 size[side] += groups * rate as usize / 8;
             }
-            experts.push(PackedExpert { gu_rate: w[0], dn_rate: w[1], gu: u64::from(w[2]), dn: u64::from(w[3]) });
         }
         let gu = t.get(&format!("{p}.moe.gu_pay"), "|u1", &[size[0]])?;
         let dn = t.get(&format!("{p}.moe.dn_pay"), "|u1", &[size[1]])?;
-        for x in &mut experts {
-            x.gu += gu.off as u64;
-            x.dn += dn.off as u64;
-        }
         let gu_al = t.get(&format!("{p}.moe.gu_al"), "<f2", &[NEXP, 2 * FF])?;
         let dn_al = t.get(&format!("{p}.moe.dn_al"), "<f2", &[NEXP, E])?;
         for (name, pay, al, k, rows) in
@@ -308,8 +298,6 @@ impl<'a, 'b, R: Fn(&Entry) -> &'b [u8]> Builder<'a, R> {
             gu_pay: gu.off as u64,
             dn_pay: dn.off as u64,
             gu_scale: gu_al.off as u64,
-            dn_scale: dn_al.off as u64,
-            experts,
         })
     }
 
@@ -453,10 +441,12 @@ fn bind<'b>(t: &Table, read: impl Fn(&Entry) -> &'b [u8]) -> io::Result<(Tensors
     let small = |name: &str| (b.read)(&t.entries[name]);
     check_vocabulary(small("embed.tier_of_tok"), small("embed.row_of_tok"), small("head.inv_perm"))?;
     let codebook = |p: &str| -> io::Result<Codebook> {
-        Ok(Codebook {
-            lut: t.at(&format!("{p}_lut_i8"), "|i1", &[1024, 4])?,
-            codebook: t.at(&format!("{p}_cb128k"), "<f2", &[16384, 4])?,
-        })
+        t.get(&format!("{p}_cb128k"), "<f2", &[16384, 4])?;
+        let lut = t.get(&format!("{p}_lut_i8"), "|i1", &[1024, 4])?;
+        if (b.read)(lut).contains(&0x80) {
+            return Err(invalid_model(format_args!("packed table {p}_lut_i8 holds -128, which has no negative")));
+        }
+        Ok(Codebook { lut: lut.off as u64 })
     };
     let packed = Packed { layers, embed, head, expert_codebook: codebook("exp")?, vocab_codebook: codebook("vocab")? };
     for (name, from) in [("token_embd.weight", "embed.q4_q"), ("output.weight", "head.t1_pay")] {

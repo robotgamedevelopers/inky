@@ -53,19 +53,22 @@ fn kl(p: &[f32], q: &[f32]) -> f64 {
     soft(p).iter().zip(soft(q)).filter(|(a, _)| **a > 1e-12).map(|(a, b)| a * (a / b.max(1e-300)).ln()).sum()
 }
 
-/// Whole prompts against a GGUF holding the same weights unpacked. What the packed engine borrows comes from that GGUF in
-/// both runs, so any difference is made by the packed paths alone. `INKY_PACKED_MODEL` is the packed file,
-/// `INKY_UNPACKED_GGUF` its conversion, made with the same `TRELLIS_GAIN`.
-fn runs_whole_prompts_like_its_gguf(borrow: impl FnOnce(PreparedModel, PreparedModel) -> PreparedModel) {
+/// Whole prompts against a GGUF holding the same weights unpacked, adding one packed part at a time. Until the last stage
+/// the rest is borrowed from that GGUF, so a difference belongs to the parts named. `INKY_PACKED_MODEL` is the packed
+/// file, `INKY_UNPACKED_GGUF` its conversion, made with the same `TRELLIS_GAIN`.
+#[test]
+#[ignore = "needs a packed weight file and its GGUF conversion"]
+fn a_packed_model_runs_whole_prompts_like_its_gguf() {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
     let (packed, unpacked) = (var("INKY_PACKED_MODEL"), var("INKY_UNPACKED_GGUF"));
     let steps = 48;
-    let prepare = |path: &str| Engine::validate_model(path, 4096, LaneStore::Contiguous).unwrap();
+    let prepare = |path: &str| Engine::prepare_model(path, 4096, LaneStore::Contiguous).unwrap();
     let prompts = [
         "Write a haiku about the sea.",
         "Write a Python function that merges two sorted lists, then explain its cost.",
         "Prove that there are infinitely many primes.",
         "List five rivers in Europe as JSON with name and length_km.",
+        "为什么天空是蓝色的？请用中文回答。", // rarer tokens: the trellis tiers of both vocabulary matrices
     ];
     // one engine at a time: each maps tens of GB for the GPU
     let (tokens, want) = {
@@ -84,36 +87,27 @@ fn runs_whole_prompts_like_its_gguf(borrow: impl FnOnce(PreparedModel, PreparedM
         }
         all
     };
-    let eng = borrow(prepare(&packed), prepare(&unpacked)).into_engine_mode(KvMode::Fp16, 4096).unwrap();
-    let never = Tokenizer::load(&eng.g).endoftext();
-    let (mut n, mut same, mut sum, mut worst) = (0, 0, 0.0, 0.0f64);
-    for ((prompt, forced), want) in tokens.iter().zip(&want) {
-        for (i, (g, w)) in walk(&eng, prompt, steps, |i, _| forced[i]).iter().zip(want).enumerate() {
-            assert!(g.iter().all(|x| x.is_finite()), "position {i}");
-            let d = kl(w, g);
-            if d > 0.02 {
-                let (a, b) = (top(w, never), top(g, never));
-                println!("prompt of {} tokens, step {i}: KL {d:.4}; GGUF {a} ({:.3}, {:.3}) packed {b} ({:.3}, {:.3})",
-                    prompt.len(), w[a as usize], w[b as usize], g[a as usize], g[b as usize]);
+    // (stage, borrow the experts, borrow the vocabulary)
+    for (stage, experts, vocabulary) in [
+        ("attention", true, true), ("attention and experts", false, true), ("attention and vocabulary", true, false),
+        ("everything", false, false),
+    ] {
+        let model = prepare(&packed);
+        let model = if experts || vocabulary { model.borrow(prepare(&unpacked), experts, vocabulary) } else { model };
+        let eng = model.into_engine_mode(KvMode::Fp16, 4096).unwrap();
+        let never = Tokenizer::load(&eng.g).endoftext();
+        let (mut n, mut same, mut sum, mut worst) = (0, 0, 0.0, 0.0f64);
+        for ((prompt, forced), want) in tokens.iter().zip(&want) {
+            for (i, (g, w)) in walk(&eng, prompt, steps, |i, _| forced[i]).iter().zip(want).enumerate() {
+                assert!(g.iter().all(|x| x.is_finite()), "{stage}: position {i}");
+                let d = kl(w, g);
+                n += 1;
+                same += usize::from(top(g, never) == top(w, never));
+                sum += d;
+                worst = worst.max(d);
             }
-            n += 1;
-            same += usize::from(top(g, never) == top(w, never));
-            sum += d;
-            worst = worst.max(d);
         }
+        println!("packed {stage}: {n} positions, same top token at {same}, mean KL {:.6}, worst {worst:.6}", sum / f64::from(n));
+        assert!(sum / f64::from(n) < 0.01 && same as f64 > 0.95 * f64::from(n), "{stage}");
     }
-    println!("{n} positions: same top token at {same}, mean KL {:.6}, worst {worst:.6}", sum / f64::from(n));
-    assert!(sum / f64::from(n) < 0.01 && same as f64 > 0.95 * f64::from(n));
-}
-
-#[test]
-#[ignore = "needs a packed weight file and its GGUF conversion"]
-fn packed_attention_runs_whole_prompts_like_its_gguf() {
-    runs_whole_prompts_like_its_gguf(|packed, gguf| packed.borrow(gguf, true, true));
-}
-
-#[test]
-#[ignore = "needs a packed weight file and its GGUF conversion"]
-fn packed_experts_run_whole_prompts_like_their_gguf() {
-    runs_whole_prompts_like_its_gguf(|packed, gguf| packed.borrow(gguf, false, true));
 }

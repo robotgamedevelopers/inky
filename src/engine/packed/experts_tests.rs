@@ -79,7 +79,7 @@ fn read_words(words: &[u8], table: &[u8], k: usize, situ: bool) -> Vec<i8> {
 }
 
 fn gpu() -> Gpu {
-    let src = [&defines(), "", include_str!("../../kernels.metal"), include_str!("../../prefill.metal"), include_str!("../../n2_experts.metal")].join("\n");
+    let src = [&defines(), "", include_str!("../../kernels.metal"), include_str!("../../prefill.metal"), include_str!("../../n2_trellis.metal"), include_str!("../../n2_experts.metal")].join("\n");
     Gpu::new_with_lang(&src, &[], true)
 }
 

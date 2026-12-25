@@ -86,6 +86,7 @@ impl Synthetic {
                 "embed.tier_of_tok" => Some((0..VOCAB).map(|t| (t % 4) as u8).collect()),
                 "embed.row_of_tok" => Some(words(&|t| [16383, 32767, 150_847, 57][t as usize % 4])),
                 "head.inv_perm" => Some(words(&|t| VOCAB as u32 - 1 - t)),
+                n if n.ends_with("_lut_i8") => Some((0..nbytes).map(|i| (i % 128) as u8).collect()),
                 n if n.ends_with(".proj") || n.ends_with("static_weight") => Some(words(&|i| (i as f32).to_bits())),
                 _ => None,
             };
@@ -216,10 +217,6 @@ fn a_complete_file_gives_the_engine_every_tensor() {
     let (_, tensors, packed) = f.parse(f.header().to_string().as_bytes()).unwrap();
     let get = |n: &str| tensors.get(n).unwrap_or_else(|| panic!("no {n}"));
     assert_eq!(packed.layers.len(), 24);
-    let l = &packed.layers[7];
-    assert_eq!((l.experts[1].gu_rate, l.experts[1].dn_rate), (5, 7));
-    assert_eq!(l.experts[1].gu - l.experts[0].gu, (E * E / 4 * 4 / 8) as u64);
-    assert_eq!(l.experts[2].dn - l.experts[1].dn, (E * FF / 4 * 7 / 8) as u64);
     get("blk.7.attn_k.weight").check("k", &[E, KV], &[T_PK_A5]).unwrap();
     get("blk.5.attn_k.weight").check("k", &[E, KV], &[T_PK_A4]).unwrap();
     get("blk.0.ffn_down_exps.weight").check("dn", &[FF, E, NEXP], &[T_PK_TRELLIS]).unwrap();
@@ -255,9 +252,7 @@ fn every_offset_is_its_named_entry() {
             });
             assert_eq!(low, want);
         }
-        assert_eq!([l.meta, l.gu_pay, l.dn_pay, l.gu_scale, l.dn_scale],
-            ["moe.meta", "moe.gu_pay", "moe.dn_pay", "moe.gu_al", "moe.dn_al"].map(e));
-        assert_eq!((l.experts[0].gu, l.experts[0].dn), (l.gu_pay, l.dn_pay));
+        assert_eq!([l.meta, l.gu_pay, l.dn_pay, l.gu_scale], ["moe.meta", "moe.gu_pay", "moe.dn_pay", "moe.gu_al"].map(e));
         let blk = |x: &str| at(&format!("blk.{i}.{x}"));
         for (ours, theirs) in
             [("attn_q", "q"), ("attn_gate", "og"), ("attn_k", "k"), ("attn_v", "v"), ("attn_output", "o"), ("attn_rel", "rel")]
@@ -303,8 +298,7 @@ fn every_offset_is_its_named_entry() {
     assert_eq!([h.rot.sg, h.rot.q, h.t0, h.t1, h.t1_scale, h.t2, h.t2_scale, h.t3, h.t3_scale, h.inv_perm],
         ["sg", "Q", "t0_w", "t1_pay", "t1_sc", "t2_pay", "t2_sc", "t3_pay", "t3_al", "inv_perm"]
             .map(|x| f.off(&format!("head.{x}"))));
-    assert_eq!([p.expert_codebook.lut, p.expert_codebook.codebook, p.vocab_codebook.lut, p.vocab_codebook.codebook],
-        ["exp_lut_i8", "exp_cb128k", "vocab_lut_i8", "vocab_cb128k"].map(|x| f.off(x)));
+    assert_eq!([p.expert_codebook.lut, p.vocab_codebook.lut], ["exp_lut_i8", "vocab_lut_i8"].map(|x| f.off(x)));
     for (ours, theirs) in [("token_embd_norm.weight", "side.embed_tokens.embed_norm.weight"),
         ("output_norm.weight", "side.norm.weight"), ("output_res_query.weight", "side.final_input.query")]
     {
@@ -328,6 +322,7 @@ fn damaged_tables_are_refused() {
     for (tok, rows) in [(8, 16384), (5, 32768), (6, 150_848), (7, 58)] {
         assert!(with("embed.row_of_tok", tok, rows).contains(&format!("token {tok} is row {rows}")));
     }
+    for t in ["exp", "vocab"] { assert!(with(&format!("{t}_lut_i8"), 9, 0x80).contains("holds -128")); }
     assert!(with("head.inv_perm", 3, VOCAB as u32).contains("row 200058 of token 3"));
     assert!(with("head.inv_perm", 3, VOCAB as u32 - 1).contains("used twice"));
 }
@@ -440,7 +435,7 @@ fn tokenizer_json_becomes_gguf_tokenizer_metadata() {
 #[ignore = "needs a packed weight file"]
 fn a_real_packed_file_prepares() {
     let path = std::env::var("INKY_PACKED_MODEL").expect("INKY_PACKED_MODEL");
-    let prepared = crate::engine::Engine::validate_model(&path, 2048, crate::engine::LaneStore::Contiguous).unwrap();
+    let prepared = crate::engine::Engine::prepare_model(&path, 2048, crate::engine::LaneStore::Contiguous).unwrap();
     let g = &prepared.g;
     assert!(g.packed.is_some());
     let Ok(reference) = std::env::var("INKY_REFERENCE_GGUF") else { return };

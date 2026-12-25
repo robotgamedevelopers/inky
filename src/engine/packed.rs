@@ -13,9 +13,22 @@ use crate::n2_attn::{gemm_kernel, low_rank_down, N2GemmArgs, N2RotArgs, N2Seg};
 use std::collections::HashMap;
 
 mod experts;
-pub(super) use experts::{defines as expert_defines, PackedExperts};
+mod vocab;
+pub(super) use experts::PackedExperts;
+pub(super) use vocab::Tokens;
 
-pub(super) const PACKED_KERNEL_NAMES: &[&str] = &[
+/// The shaders a packed model adds after the engine's own, with what they take from the host.
+pub(super) fn shaders() -> String {
+    [
+        experts::defines().as_str(), include_str!("../n2_attn.metal"), include_str!("../n2_trellis.metal"),
+        include_str!("../n2_experts.metal"), include_str!("../n2_vocab.metal"),
+    ].join("\n")
+}
+
+/// Kernels every packed model dispatches; the experts' are built with their words.
+pub(super) fn kernel_names() -> impl Iterator<Item = &'static str> { ATTENTION_KERNELS.iter().chain(vocab::KERNEL_NAMES).copied() }
+
+const ATTENTION_KERNELS: &[&str] = &[
     "k_n2_rot", "k_n2_gemm4", "k_n2_gemm5", "k_n2_gemm_rg4_16", "k_n2_gemm_rg4_32", "k_n2_gemm_rg5_16", "k_n2_gemm_rg5_32",
 ];
 pub(super) const LOW_RANK: usize = 32;
@@ -31,9 +44,11 @@ struct Correction { a: u64, down: u32 }
 #[derive(Clone, Copy, Debug)]
 struct Proj { rot: Rot, scale: u64, low_rank: Option<Correction> }
 
-/// The attention projections of a packed file, by the file offset of their payload.
+/// The side tables of a packed file: its attention projections by the file offset of their payload, its vocabulary and
+/// its experts.
 pub(super) struct PackedProjections {
     by_payload: HashMap<u64, Proj>,
+    vocab: vocab::Vocabulary,
     /// input rotations of every layer's experts: gate/up, down
     expert_inputs: Vec<[Rot; 2]>,
     /// set once the file is bound; `None` when a test borrowed the experts of a GGUF
@@ -57,7 +72,7 @@ impl PackedProjections {
             add(&l.wq, attn, side.q_low_rank.map(|low| correction(g, low, side.attn_in, pb)));
             add(&l.wo, out, side.o_low_rank.map(|low| correction(g, low, side.o_in, pb)));
         }
-        PackedProjections { by_payload, expert_inputs, experts: None }
+        PackedProjections { by_payload, vocab: vocab::Vocabulary::build(g, packed, pb), expert_inputs, experts: None }
     }
 }
 
@@ -79,7 +94,7 @@ fn correction(g: &Gguf, low: LowRank, r: Rotation, pb: &mut Pb) -> Correction {
     Correction { a: low.a, down: pb.raw(&bytes) / 4 }
 }
 
-pub(super) fn is_packed_projection(s: &HSeg) -> bool { matches!(s.wtype, T_PK_A4 | T_PK_A5) }
+pub(super) fn is_packed_projection(s: &HSeg) -> bool { crate::gguf::packed::is_packed(s.wtype) }
 
 impl Engine {
     /// A packed model has kernels for the batched path only. A session on it uses a paged lane, which decodes there.
@@ -87,6 +102,10 @@ impl Engine {
 
     /// `gemm_h` / `gemm_h_dec` for a list holding packed projections. The plain segments keep their own kernels.
     pub(super) fn gemm_packed(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
+        if segs[0].wtype == T_PK_VOCAB {
+            assert_eq!(segs.len(), 1, "the head is dispatched alone");
+            return self.head_packed(e, cls, &segs[0], t);
+        }
         let proj = self.packed.as_ref().expect("a packed projection needs a packed model");
         if self.skip.get() & (1 << cls) != 0 { return; }
         let b = self.ba.get();
@@ -128,23 +147,23 @@ impl Engine {
         e.barrier();
         for list in lists.iter().filter(|l| !l.is_empty()) {
             let (args, tiles) = N2GemmArgs::new(t as u32, list);
-            let (kernel, grid, threads) = gemm_kernel(list[0].bits, t, tiles);
+            let (kernel, grid, threads) = gemm_kernel(&args, tiles);
             self.go_nb(e, cls, kernel, &args, grid, threads);
         }
         if plain.is_empty() { e.barrier(); } else { self.gemm_h_dec(e, cls, &plain, t, dec); }
     }
 
-    /// Encodes `f`, which reads expert or vocabulary weights. In the test binary a packed model can borrow those from a
-    /// GGUF (`PreparedModel::borrow`), whose file is then bound for `f` alone.
-    pub(super) fn on_big_weights(&self, e: &Enc, f: impl FnOnce()) {
+    /// Encodes `f`, which reads `w`. In the test binary a packed model can borrow big matrices from a GGUF
+    /// (`PreparedModel::borrow`), whose file is then bound for `f` alone.
+    pub(super) fn on_weights_of(&self, e: &Enc, w: &QW, f: impl FnOnce()) {
         #[cfg(test)]
-        if let Some((buf, _)) = &self.lender {
+        if let Some((buf, _)) = self.lender.as_ref().filter(|_| !crate::gguf::packed::is_packed(w.ty)) {
             e.buf(buf, 0, 0);
             f();
             e.buf(&self.w, 0, 0);
             return;
         }
-        let _ = e;
+        let _ = (e, w);
         f();
     }
 }

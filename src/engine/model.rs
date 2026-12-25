@@ -2,16 +2,6 @@
 
 use super::*;
 
-/// Whether this build can run a packed weight file. Every dispatch of a `T_PK_*` weight needs its kernel first.
-const PACKED_KERNELS: bool = false;
-
-fn check_runnable(packed: bool) -> io::Result<()> {
-    if packed && !PACKED_KERNELS {
-        return Err(invalid_model("this build reads packed weights but has no kernels to run them yet"));
-    }
-    Ok(())
-}
-
 const MAX_PREFILL_CHUNK: usize = 4096;
 
 pub(super) fn configured_prefill_chunk(value: Result<String, std::env::VarError>, context: usize) -> Result<usize, &'static str> {
@@ -208,12 +198,6 @@ mod tests {
         assert!(pb.half(&one_tensor(T_F32, &[0; 32]), "t", &[8]).is_ok());
         assert!(pb.half(&one_tensor(T_F16, &[0; 16]), "t", &[8]).is_err());
     }
-
-    #[test]
-    fn a_packed_file_is_refused_until_its_kernels_exist() {
-        assert_eq!(check_runnable(true).is_ok(), PACKED_KERNELS);
-        assert!(check_runnable(false).is_ok());
-    }
 }
 
 impl PreparedModel {
@@ -236,8 +220,6 @@ impl PreparedModel {
     }
 
     pub fn into_engine_mode(mut self, mode: crate::blocks::KvMode, chunk: usize) -> io::Result<Engine> {
-        #[cfg(test)]
-        check_runnable(self.g.packed.is_some() && self.lender.is_none())?;
         let kv8 = mode == crate::blocks::KvMode::Kv8;
         let kv4 = mode == crate::blocks::KvMode::Kv4;
         let exact = !kv8 && !kv4 && EXACT.load(std::sync::atomic::Ordering::Relaxed);
@@ -290,11 +272,7 @@ impl PreparedModel {
             include_str!("../prefill.metal"),
             include_str!("../bench_kernels.metal"),
             include_str!("../lora.metal"),
-            if projections.is_some() {
-                [super::packed::expert_defines().as_str(), include_str!("../n2_attn.metal"), include_str!("../n2_experts.metal")].concat()
-            } else {
-                String::new()
-            }
+            if projections.is_some() { super::packed::shaders() } else { String::new() }
         );
         let kvb = mode.kvb_tag() as usize;
         let kv_row_bytes = mode.row_bytes() as usize;
@@ -309,7 +287,7 @@ impl PreparedModel {
         }
         let mut packed = projections;
         if let Some(run) = &mut packed {
-            for name in super::packed::PACKED_KERNEL_NAMES { gpu.pso(name); }
+            for name in super::packed::kernel_names() { gpu.pso(name); }
             let side = self.g.packed.as_ref().expect("projections come from a packed file");
             if self.layers[0].gu.ty == T_PK_TRELLIS {
                 run.experts = Some(super::packed::PackedExperts::build(&gpu, &self.g, side, &w)?);
@@ -479,13 +457,6 @@ impl Engine {
     /// `LaneStore::Contiguous` admits at most `MAX_CONTIGUOUS_CONTEXT`; `LaneStore::Pooled` admits up to
     /// `MAX_POOLED_CONTEXT`, and above `MAX_CONTIGUOUS_CONTEXT` the engine refuses `Lane::new`.
     pub fn prepare_model(path: &str, max_ctx: usize, store: LaneStore) -> io::Result<PreparedModel> {
-        let prepared = Self::validate_model(path, max_ctx, store)?;
-        check_runnable(prepared.g.packed.is_some())?;
-        Ok(prepared)
-    }
-
-    /// [`Engine::prepare_model`] for a file this build may not be able to run.
-    pub(crate) fn validate_model(path: &str, max_ctx: usize, store: LaneStore) -> io::Result<PreparedModel> {
         check_load_context(max_ctx, store)?;
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path)?;

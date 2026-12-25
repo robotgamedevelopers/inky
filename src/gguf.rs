@@ -7,7 +7,6 @@ use std::io::{self, ErrorKind};
 use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 
-#[allow(dead_code)] // expert and vocabulary offsets, until their packed kernels are dispatched
 #[path = "gguf/packed.rs"] // named, because the fuzz target includes this file by path
 pub mod packed;
 pub use packed::{T_PK_A4, T_PK_A5, T_PK_TRELLIS, T_PK_VOCAB};
