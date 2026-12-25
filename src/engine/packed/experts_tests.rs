@@ -177,7 +177,10 @@ fn expert_kernels_multiply_by_the_words() {
         put(count, COUNTS.len() as u32);
         let mut runs: Vec<(String, Vec<u16>)> = Vec::new();
         for name in KERNEL_NAMES.iter().filter(|n| n.ends_with(if situ { "_gu" } else { "_dn" })) {
+            // the kernels that share an unpack between simdgroups take one grid order, and the smaller one tiles of up to 64
+            let shared = [("sg4", 4), ("sg8", 8)].iter().find(|(s, _)| name.contains(s)).map_or(0, |x| x.1);
             for tiles_first in [0, 1] {
+                if shared > 0 && tiles_first == 0 { continue; }
                 let a = gpu.buffer_with(&arena);
                 let cb = gpu.cmd();
                 let e = Enc::new(&cb);
@@ -191,7 +194,8 @@ fn expert_kernels_multiply_by_the_words() {
                     xh_off: 0, tiles_off: tiles as u32, ntiles_off: count as u32, out_off: out as u32, ldo: out_row as u32,
                     situ: u32::from(situ), aw_off: aw as u32, beta, lbeta, gs_lo: 0, gs_hi: 0, pad0: tiles_first, pad1: 0,
                 }, 5);
-                e.dispatch(if tiles_first == 1 { (COUNTS.len(), 144, 1) } else { (144, COUNTS.len(), 1) }, 32);
+                let blocks = if shared > 0 { 36 } else { 144 };
+                e.dispatch(if tiles_first == 1 { (COUNTS.len(), blocks, 1) } else { (blocks, COUNTS.len(), 1) }, 32 * shared.max(1));
                 e.end();
                 cb.commit();
                 crate::metal::wait_completed(&cb, name, 0).unwrap();
@@ -199,7 +203,15 @@ fn expert_kernels_multiply_by_the_words() {
                 runs.push((format!("{name}, tiles first {tiles_first}"), got));
             }
         }
-        for (name, r) in &runs[1..] { assert!(*r == runs[0].1, "{name} differs from {}", runs[0].0); }
+        for (name, r) in &runs[1..] {
+            // sg4 leaves rows past the 64th of a tile alone
+            let mut at = 0;
+            for n in COUNTS {
+                let rows = at..at + if name.contains("sg4") { n.min(64) } else { n };
+                assert!(r[rows.start * out_row..rows.end * out_row] == runs[0].1[rows.start * out_row..rows.end * out_row], "{name} differs from {} at {n} rows", runs[0].0);
+                at += n;
+            }
+        }
 
         let (mut err, mut size) = (0.0f64, 0.0f64);
         for t in 0..rows {

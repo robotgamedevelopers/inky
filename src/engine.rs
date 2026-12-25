@@ -11065,7 +11065,6 @@ impl Engine {
         }
         let tile = 32usize;
         let packed_experts = l.gu.ty == T_PK_TRELLIS;
-        let (gu_y, dn_y) = if packed_experts { Self::EXPERT_BLOCKS } else { ((FF / 32) as u32, (E / 64) as u32) };
         let old_moe_dec = switches::env("INK_OLD_MOE_DEC");
         let grp_moe_dec = Self::want_decode_sized(dec, self.verify_record.get(), n)
             && fast_paths::grouped_moe_decode_gate(self.hgemm, old_moe_dec).is_on();
@@ -11106,8 +11105,8 @@ impl Engine {
                 inv_off: b.inv,
                 aw_off: b.aw,
                 ind_off: b.ind,
-                gu_y,
-                dn_y,
+                gu_y: (FF / 32) as u32,
+                dn_y: (E / 64) as u32,
                 tiles_off: b.tl,
                 pad: [0; 3],
             };
@@ -11130,8 +11129,8 @@ impl Engine {
                     inv_off: b.inv,
                     aw_off: b.aw,
                     ind_off: b.ind,
-                    gu_y,
-                    dn_y,
+                    gu_y: (FF / 32) as u32,
+                    dn_y: (E / 64) as u32,
                     tiles_off: b.tl,
                     pad: [0; 2],
                 };

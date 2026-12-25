@@ -8,7 +8,8 @@ use crate::gguf::packed::TRELLIS_GAIN;
 const WORDS: usize = GU_WORDS + E * FF / 2;
 const GU_WORDS: usize = E * 2 * FF / 2;
 pub(super) const KERNEL_NAMES: &[&str] =
-    &["k_n2_exp2_gu", "k_n2_exp2_dn", "k_n2_exp4_gu", "k_n2_exp4_dn", "k_n2_exp8_gu", "k_n2_exp8_dn"];
+    &["k_n2_exp2_gu", "k_n2_exp2_dn", "k_n2_exp4_gu", "k_n2_exp4_dn", "k_n2_exp8_gu", "k_n2_exp8_dn",
+      "k_n2_exp_sg4_gu", "k_n2_exp_sg4_dn", "k_n2_exp_sg8_gu", "k_n2_exp_sg8_dn"];
 
 /// What `n2_experts.metal` takes from the host.
 pub(in crate::engine) fn defines() -> String {
@@ -70,9 +71,6 @@ impl PackedExperts {
 }
 
 impl Engine {
-    /// Blocks of one expert matrix, `(gate/up, down)`: what the routers write as the grid of the packed kernels.
-    pub(in crate::engine) const EXPERT_BLOCKS: (u32, u32) = ((FF / 8) as u32, (E / 16) as u32);
-
     /// The expert slot of a packed layer over `n` routed rows: routed half rows at `fh` in, one output per assignment in
     /// `b.yd`. `dec` is the grouped decode's tile classes and grid order, otherwise the prefill router's.
     pub(in crate::engine) fn packed_experts(&self, e: &Enc, l: &Layer, fh: u32, n: usize, dec: Option<[u32; NTC_DEC]>) {
@@ -117,12 +115,14 @@ impl Engine {
                         beta: self.situ_beta, lbeta: self.situ_lbeta, gs_lo, gs_hi,
                         pad0: dec.is_none() as u32, pad1: 0,
                     };
-                    // class 0 holds 65 to 128 rows a tile, class 1 up to 64
-                    let kernel = KERNEL_NAMES[2 * if c == 0 { 2 } else { usize::from(dec.is_none()) } + usize::from(!situ)];
+                    // Class 0 holds 65 to 128 rows a tile, class 1 up to 64. A prefill tile shares one unpack between four or
+                    // eight simdgroups, over the router's ordinary grid of 64-row tiles.
+                    let (form, threads) = match (dec.is_some(), c) { (true, 0) => (2, 32), (true, _) => (0, 32), (_, 0) => (4, 256), _ => (3, 128) };
+                    let kernel = KERNEL_NAMES[2 * form + usize::from(!situ)];
                     e.tag(cls);
                     e.pso(&self.gpu.pso(kernel));
                     e.bytes(&a, 5);
-                    e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + if situ { 0 } else { 4 * NTC } + c * 4) * 4, 32);
+                    e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + if situ { 0 } else { 4 * NTC } + c * 4) * 4, threads);
                 }
                 e.barrier();
             }
