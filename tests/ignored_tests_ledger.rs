@@ -366,6 +366,18 @@ fn every_ignored_test_is_ledgered_and_wired_to_a_ci_tier() {
             "engine::tests::paged_verify_kv_snapshot_and_restore_covers_all_48_loop_passes",
         ),
         (
+            "src/engine/expert_words.rs",
+            "expert_words_multiply_matches_the_file_format",
+            ".github/workflows/nightly.yml",
+            "engine::expert_words::tests::expert_words_multiply_matches_the_file_format",
+        ),
+        (
+            "src/engine/expert_words.rs",
+            "a_real_packed_file_relays_exactly",
+            "tests/packed-model.sh",
+            "engine::expert_words::tests::a_real_packed_file_relays_exactly",
+        ),
+        (
             "src/engine/tests.rs",
             "prefill_moe_sg_per_format_kernels_match_generic_bit_for_bit",
             ".github/workflows/nightly.yml",

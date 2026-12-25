@@ -12,6 +12,7 @@ mod model;
 pub mod fast_paths;
 pub mod switches;
 mod sparse_prefill;
+mod expert_words;
 pub use sparse_prefill::{sparse_prefill_cfg_from, sparse_prefill_task_cpu, SparsePrefillCfg, SparsePrefillStats};
 #[cfg(test)]
 pub use sparse_prefill::{sparse_prefill_plan, SparsePrefillPlan};
