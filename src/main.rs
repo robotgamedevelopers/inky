@@ -24,6 +24,7 @@ mod json_grammar;
 mod lora;
 mod memd;
 mod metal;
+mod n2_attn;
 mod poolgate;
 mod prompt_lookup;
 mod prefix;

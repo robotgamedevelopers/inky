@@ -7,7 +7,7 @@ use objc2_metal::{
 /// Real compute devices only. A missing device skips the shader tests. GitHub-hosted
 /// `macos-latest` returns an Apple Paravirtual device whose compute shaders no-op and
 /// leave zero-initialized buffers, which would look like token 0.
-fn metal_device_runs_compute() -> bool {
+pub(crate) fn metal_device_runs_compute() -> bool {
     let Some(dev) = MTLCreateSystemDefaultDevice() else {
         eprintln!("Metal shader regression skipped: no Metal device");
         return false;

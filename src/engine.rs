@@ -9,6 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 mod model;
+mod packed;
 pub mod fast_paths;
 pub mod switches;
 mod sparse_prefill;
@@ -1749,6 +1750,9 @@ pub struct BArena {
     ind: u32,
     aw: u32,
     fh: u32,
+    /// packed models only (zero otherwise): rotated inputs, half rows of up to `NH * HD`, `E` and `E`; low-rank inner rows
+    pk_x: [u32; 3],
+    pk_g: u32,
     sk: u32,
     sv: u32,
     wo_y: u32,
@@ -1860,6 +1864,13 @@ impl BArena {
         b.part = take_aligned(NH * b.part_slots as usize * (HD + 2), 64);
         b.end = o;
         b
+    }
+    /// Adds the scratch of packed projections behind the regions every model has.
+    fn with_packed_scratch(mut self) -> BArena {
+        let mut take = |n: usize| { let r = self.end; self.end += (n.div_ceil(64) * 64) as u32; r };
+        self.pk_x = [take(self.cap * NH * HD / 2), take(self.cap * E / 2), take(self.cap * E / 2)];
+        self.pk_g = take(self.cap * packed::LOW_RANK);
+        self
     }
     fn vec(&self, i: usize) -> u32 {
         self.vec0 + (i * self.cap * E) as u32
@@ -2557,6 +2568,11 @@ pub struct Engine {
     // Last fields so Metal device/pipelines and the mmapped GGUF outlive every Metal buffer on Engine.
     pub gpu: Gpu,
     pub g: Gguf,
+    /// Set for a packed weight file (`gguf::packed`).
+    packed: Option<packed::PackedProjections>,
+    /// A GGUF lending its experts and vocabulary to a packed model, and its file's buffer.
+    #[cfg(test)]
+    lender: Option<(Buf, Gguf)>,
 }
 
 impl Drop for Engine {
@@ -5474,6 +5490,7 @@ impl Engine {
             return;
         }
         let nb = BArena::new(self.ar.total, t, self.hgemm, self.kv_mode().kvb_tag() as usize, self.vocab_pad(), self.max_ctx);
+        let nb = if self.packed.is_some() { nb.with_packed_scratch() } else { nb };
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
         self.lora.reserve_rows(&self.gpu, t);
@@ -6637,6 +6654,7 @@ impl Engine {
                         if fuse_down_half { b.gh[c] } else { b.ctrlg[c] },
                     );
                     sg.hout = fuse_down_half as u32;
+                    sg.wtype = self.side_type();
                     sg
                 })
                 .collect();
@@ -6788,6 +6806,9 @@ impl Engine {
     }
     /// fp16-activation tensor GEMM over segments (weight, wsrc, half input, output, ldo); barrier after
     fn gemm_h(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize) {
+        if segs.iter().any(packed::is_packed_projection) {
+            return self.gemm_packed(e, cls, segs, t, false);
+        }
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
@@ -6809,6 +6830,9 @@ impl Engine {
     }
 
     fn gemm_h_dec(&self, e: &Enc, cls: u32, segs: &[HSeg], t: usize, dec: bool) {
+        if segs.iter().any(packed::is_packed_projection) {
+            return self.gemm_packed(e, cls, segs, t, dec);
+        }
         if !dec || t > MAX_SPANS || !fast_paths::decode_gemm_gate(switches::env("INK_OLD_MOE_DEC")).is_on() {
             self.gemm_h(e, cls, segs, t);
             return;
@@ -6880,6 +6904,8 @@ impl Engine {
             ..Default::default()
         }
     }
+    /// The 16-bit type of the router and loop-controller matrices in the parameter buffer.
+    fn side_type(&self) -> u32 { if self.packed.is_some() { T_F16 } else { T_BF16 } }
     fn hseg_pb(off: u32, rows: u32, k: u32, xh: u32, out: u32) -> HSeg {
         HSeg {
             w_lo: off,
@@ -7680,6 +7706,8 @@ impl Engine {
         let blocked_slab = Rc::new(RefCell::new(BlockedSlab::new(max_ctx.div_ceil(crate::blocks::BLOCK).max(1))));
         let zero_qw = model::QW { off: 0, row_bytes: 0, ty: 0, rows: 256, k: 0, expert_bytes: 0, gs: 0 };
         Engine {
+            packed: None,
+            lender: None,
             w,
             pb,
             ctr,
@@ -9306,7 +9334,7 @@ impl Engine {
                 eps: self.eps,
                 pad: 0,
             };
-            self.go(&e, C_EMBED, "k_embed_dec", &ea, (n, 1, 1), 256);
+            self.on_big_weights(&e, || self.go(&e, C_EMBED, "k_embed_dec", &ea, (n, 1, 1), 256));
             drop(slab);
             if n_dec < spans.len() {
                 for (si, sp) in spans.iter().enumerate().skip(n_dec) {
@@ -9322,7 +9350,7 @@ impl Engine {
                         eps: self.eps,
                     };
                     e.buf(&sp.lane.toks, 0, 6);
-                    self.go_nb(&e, C_EMBED, "k_embed", &ea_pf, (sp.t, 1, 1), 256);
+                    self.on_big_weights(&e, || self.go_nb(&e, C_EMBED, "k_embed", &ea_pf, (sp.t, 1, 1), 256));
                 }
                 e.barrier();
             }
@@ -9444,7 +9472,7 @@ impl Engine {
                     eps: self.eps,
                 };
                 e.buf(&sp.lane.toks, 0, 6);
-                self.go_nb(&e, C_EMBED, "k_embed", &ea, (sp.t, 1, 1), 256);
+                self.on_big_weights(&e, || self.go_nb(&e, C_EMBED, "k_embed", &ea, (sp.t, 1, 1), 256));
             }
             e.barrier();
             None
@@ -9812,7 +9840,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[job], 1);
             let mut hs = Engine::hseg(&self.output, half, logits);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h(e, C_LMHEAD, &[hs], 1);
+            self.on_big_weights(e, || self.gemm_h(e, C_LMHEAD, &[hs], 1));
         } else {
             self.mix(e, C_OMIX, &[job]);
             self.mv(e, C_LMHEAD, &[Engine::seg(&self.output, self.ar.fout, logits)]);
@@ -9852,7 +9880,7 @@ impl Engine {
         for g in &gemms {
             let mut hs = Engine::hseg(&self.output, half + (g.k0 * E / 2) as u32, if g.direct { b.lg + (g.k0 * vp) as u32 } else { b.yd });
             hs.ldo = vp as u32;
-            self.gemm_h(e, C_LMHEAD, &[hs], g.rows);
+            self.on_big_weights(e, || self.gemm_h(e, C_LMHEAD, &[hs], g.rows));
             if !g.direct {
                 let mut a = RowCopyArgs {
                     src_off: b.yd,
@@ -9885,7 +9913,7 @@ impl Engine {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut hs = Engine::hseg(&self.output, b.xh[0], lg_off);
             hs.ldo = self.vocab_pad() as u32;
-            self.gemm_h_dec(e, C_LMHEAD, &[hs], n, decode);
+            self.on_big_weights(e, || self.gemm_h_dec(e, C_LMHEAD, &[hs], n, decode));
         } else {
             self.mix_t(e, C_OMIX, &[j], n);
             let mut gs = Engine::gseg(&self.output, b.fin, lg_off);
@@ -11021,7 +11049,8 @@ impl Engine {
             ..Default::default()
         };
         if rth {
-            self.gemm_h_dec(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
+            let rs = HSeg { wtype: self.side_type(), ..Engine::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog) };
+            self.gemm_h_dec(e, C_ROUTER, &[rs], n, Self::want_decode_sized(dec, self.verify_record.get(), n));
         } else {
             self.gemm(e, C_ROUTER, &[rs], n);
         }
@@ -11110,6 +11139,8 @@ impl Engine {
                 self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             }
         }
+        // The expert slot: reads the routed rows (`b.fh`, `b.perm`, tiles) and leaves each assignment's output in `b.yd`.
+        self.on_big_weights(e, || {
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32,
@@ -11319,6 +11350,7 @@ impl Engine {
             let (grid, tg) = moe_grid(E);
             self.go(e, C_DOWN, mg, &dn, grid, tg);
         }
+        });
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
             self.go(e, C_COMB2, "k_moe_comb_h", &ca, (n, E.div_ceil(1024), 1), 256);
@@ -14479,7 +14511,7 @@ pub fn loopcd_blend_row(z3: &mut [f32], z1: &[f32], softcap: f32, omega_max: f32
 }
 
 #[cfg(test)]
-mod sampling_tests;
+pub(crate) mod sampling_tests;
 
 #[cfg(test)]
 mod kv8_tc_tests;

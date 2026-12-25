@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libc = "0.2"
 libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [[bin]]
 name = "gguf_load"

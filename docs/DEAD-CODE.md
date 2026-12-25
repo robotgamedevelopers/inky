@@ -19,6 +19,7 @@ Every `allow(dead_code)` attribute in `src/` is audited against two independent 
 | `src/scheduler/verify.rs` | `#![allow(dead_code)]` | `held-open-pr` | Bounded speculative verification planner, multi-token budget accounting, and greedy acceptance helpers consumed by `inky verify`, unit tests, and held for serving (`#42`, `#80`). |
 | `src/spill.rs` | `#![allow(dead_code)]` | `trace-reference` | Layer 4 `SpillStore` and `SpillPoolBackend` working-set reservation API consumed by `inky serve`, unit tests, and `scripts/serve-ownership-traces.rs`. |
 | `src/main.rs` | `mod blockbook;` | `trace-reference` | `BlockBook` reference model consumed by `scripts/blockbook-traces.rs` and `scripts/cache-traces.rs` (`EVERY` and `PROMPT` are live in `serve::block_cache`). |
+| `src/gguf.rs` | `pub mod packed;` | `kept-api` | File offsets of the packed expert and vocabulary tables, checked by the reader's tests; the attribute goes when their kernels are dispatched. |
 | `src/gguf.rs` | `AF(Vec<f64>),` | `kept-spec` | GGUF v3 binary metadata array variant populated by `read_val` (`ty == 12`). |
 | `src/gguf.rs` | `pub fn open_bytes(bytes: &[u8]) -> io::Result<Gguf> {` | `kept-api` | Anonymous-mapping in-memory GGUF parser entrypoint consumed by `fuzz/fuzz_targets/gguf_load.rs` and unit tests. |
 | `src/engine.rs` | `pub fn no_grp_dec(&self) -> bool {` | `kept-api` | Symmetric accessor paired with `Engine::set_no_grp_dec`. |
